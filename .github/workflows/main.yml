@@ -14,6 +14,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Unpack the project zip
+        run: |
+          ZIP=$(find . -maxdepth 1 -iname "*.zip" | head -n 1)
+          if [ -z "$ZIP" ]; then
+            echo "No .zip found in the repo root. Upload MusicWidget.zip to the repo."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/proj"
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/proj"
+          ROOT=$(dirname "$(find "$RUNNER_TEMP/proj" -name settings.gradle.kts | head -n 1)")
+          echo "PROJECT_DIR=$ROOT" >> "$GITHUB_ENV"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -32,9 +44,16 @@ jobs:
           gradle-version: 8.10.2
 
       - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: |
+          cd "$PROJECT_DIR"
+          gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" out/
 
       - uses: actions/upload-artifact@v4
         with:
           name: MusicWidget-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: out/app-debug.apk
