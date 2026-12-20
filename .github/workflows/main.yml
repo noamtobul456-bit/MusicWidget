@@ -17,12 +17,11 @@ jobs:
           set -e
           P="$RUNNER_TEMP/MusicWidget"
           rm -rf "$P"
-          mkdir -p "$P/app" "$P/app/src/main" "$P/app/src/main/java/com/example/musicwidget" "$P/app/src/main/res/drawable" "$P/app/src/main/res/mipmap-anydpi-v26" "$P/app/src/main/res/values" "$P/app/src/main/res/xml"
+          mkdir -p "$P/app" "$P/app/src/main" "$P/app/src/main/java/com/example/musicwidget" "$P/app/src/main/res/anim" "$P/app/src/main/res/drawable" "$P/app/src/main/res/layout" "$P/app/src/main/res/mipmap-anydpi-v26" "$P/app/src/main/res/values" "$P/app/src/main/res/xml"
           cat > "$P/app/build.gradle.kts" <<'__END_OF_FILE__'
           plugins {
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
-              id("org.jetbrains.kotlin.plugin.compose")
           }
 
           android {
@@ -51,14 +50,9 @@ jobs:
               kotlinOptions {
                   jvmTarget = "17"
               }
-
-              buildFeatures {
-                  compose = true
-              }
           }
 
           dependencies {
-              implementation("androidx.glance:glance-appwidget:1.1.1")
               implementation("androidx.core:core-ktx:1.13.1")
               implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
           }
@@ -102,7 +96,11 @@ jobs:
                   </service>
 
                   <receiver
-                      android:name=".MusicWidgetReceiver"
+                      android:name=".TransportReceiver"
+                      android:exported="false" />
+
+                  <receiver
+                      android:name=".MusicWidgetProvider"
                       android:exported="true">
                       <intent-filter>
                           <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
@@ -121,6 +119,9 @@ jobs:
           import android.graphics.Bitmap
           import android.graphics.BitmapFactory
           import android.graphics.Canvas
+          import android.graphics.RectF
+          import android.graphics.Shader
+          import android.graphics.BitmapShader
           import android.graphics.Paint
           import android.graphics.Rect
           import android.net.Uri
@@ -184,6 +185,33 @@ jobs:
               }
           }
 
+          object ArtCover {
+              private const val SIZE = 220
+
+              fun makeOrNull(src: Bitmap): Bitmap? = try {
+                  make(src)
+              } catch (e: Exception) {
+                  null
+              }
+
+              private fun make(src: Bitmap): Bitmap {
+                  val soft = if (src.config == Bitmap.Config.HARDWARE) {
+                      src.copy(Bitmap.Config.ARGB_8888, false)
+                  } else {
+                      src
+                  }
+                  val side = minOf(soft.width, soft.height)
+                  val square = Bitmap.createBitmap(soft, (soft.width - side) / 2, (soft.height - side) / 2, side, side)
+                  val scaled = Bitmap.createScaledBitmap(square, SIZE, SIZE, true)
+                  val out = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+                  val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+                  paint.shader = BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                  val r = SIZE * 0.14f
+                  Canvas(out).drawRoundRect(RectF(0f, 0f, SIZE.toFloat(), SIZE.toFloat()), r, r, paint)
+                  return out
+              }
+          }
+
           object ArtLoader {
               fun load(context: Context, uriString: String): Bitmap? = try {
                   val uri = Uri.parse(uriString)
@@ -231,18 +259,27 @@ jobs:
           import android.text.StaticLayout
           import android.text.TextPaint
           import android.text.TextUtils
-          import kotlin.math.abs
+          import kotlin.math.ceil
           import kotlin.math.sqrt
 
           object LyricsRenderer {
 
               private const val DIM_ALPHA = 0.55f
-              private const val MAX_PIXELS = 200_000f
+              private const val GAP_DP = 5f
+              private const val MAX_PIXELS = 180_000f
 
-              private class Slot(val cy: Float, val alpha: Float, val small: Float)
+              private fun lineHeight(sp: Float, bold: Boolean): Float {
+                  val p = TextPaint(Paint.ANTI_ALIAS_FLAG)
+                  p.textSize = sp
+                  p.typeface = if (bold) Typeface.create(Typeface.DEFAULT, Typeface.BOLD) else Typeface.DEFAULT
+                  return ceil(p.descent() - p.ascent())
+              }
 
-              fun render(lines: List<LyricLine>, from: Int, t: Float, spec: LyricSpec, density: Float): Bitmap? {
-                  if (from !in lines.indices) return null
+              fun blockHeightDp(bigSp: Float, smallSp: Float): Float =
+                  2f * lineHeight(bigSp, true) + 2f * (lineHeight(smallSp, false) + GAP_DP)
+
+              fun renderBlock(lines: List<LyricLine>, idx: Int, spec: LyricSpec, density: Float): Bitmap? {
+                  if (idx !in lines.indices) return null
 
                   var d = density
                   val rawW = spec.widthDp * d
@@ -253,89 +290,48 @@ jobs:
                   val h = (spec.heightDp * d).toInt()
                   if (w < 20 || h < 12) return null
 
-                  val bigPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                      color = Color.WHITE
-                      textSize = spec.bigSp * d
-                      typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                  }
-                  val smallPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                      color = Color.WHITE
-                      textSize = spec.smallSp * d
-                      typeface = Typeface.DEFAULT
-                  }
+                  val bigPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
+                  bigPaint.color = Color.WHITE
+                  bigPaint.textSize = spec.bigSp * d
+                  bigPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+
+                  val smallPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
+                  smallPaint.color = Color.WHITE
+                  smallPaint.textSize = spec.smallSp * d
+                  smallPaint.typeface = Typeface.DEFAULT
+
                   val align = if (spec.centered) Layout.Alignment.ALIGN_CENTER else Layout.Alignment.ALIGN_NORMAL
-                  val gap = 5f * d
-                  val height = h.toFloat()
-
-                  fun make(text: String, paint: TextPaint, maxLines: Int): StaticLayout =
-                      StaticLayout.Builder.obtain(text, 0, text.length, paint, w)
-                          .setAlignment(align)
-                          .setMaxLines(maxLines)
-                          .setEllipsize(TextUtils.TruncateAt.END)
-                          .setIncludePad(false)
-                          .build()
-
-                  val bigCache = HashMap<Int, StaticLayout>()
-                  val smallCache = HashMap<Int, StaticLayout>()
-                  fun big(k: Int): StaticLayout = bigCache.getOrPut(k) { make(lines[k].text, bigPaint, 2) }
-                  fun small(k: Int): StaticLayout = smallCache.getOrPut(k) { make(lines[k].text, smallPaint, 1) }
-
-                  val oneBig = make("Ag", bigPaint, 1).height.toFloat()
-                  val oneSmall = make("Ag", smallPaint, 1).height.toFloat()
-                  val fits = oneBig * 2f + 2f * (oneSmall + gap) <= height
-                  val slide = height * 0.25f
-
-                  fun slot(c: Int, k: Int): Slot {
-                      val dk = k - c
-                      val yc = height / 2f
-                      if (dk == 0) return Slot(yc, 1f, 0f)
-                      if (!fits) return Slot(yc + (if (dk < 0) -slide else slide), 0f, 1f)
-                      val sign = if (dk < 0) -1f else 1f
-                      val curHeight = if (c in lines.indices) big(c).height.toFloat() else oneBig
-                      val near = yc + sign * (curHeight / 2f + gap + oneSmall / 2f)
-                      return when (abs(dk)) {
-                          1 -> Slot(near, DIM_ALPHA, 1f)
-                          2 -> Slot(near + sign * (oneSmall + gap), 0f, 1f)
-                          else -> Slot(yc + sign * height, 0f, 1f)
-                      }
-                  }
-
-                  val to = if (t > 0f && from + 1 in lines.indices) from + 1 else from
-                  val e = if (to == from) 0f else ease(t)
+                  val gap = GAP_DP * d
+                  val bigLine = ceil(bigPaint.descent() - bigPaint.ascent())
+                  val smallLine = ceil(smallPaint.descent() - smallPaint.ascent())
+                  val total = 2f * bigLine + 2f * smallLine + 2f * gap
+                  val top = (h - total) / 2f
 
                   val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                   val canvas = Canvas(bmp)
-                  for (k in (from - 2)..(from + 3)) {
-                      if (k !in lines.indices) continue
-                      val a = slot(from, k)
-                      val b = slot(to, k)
-                      val cy = a.cy + (b.cy - a.cy) * e
-                      val alpha = a.alpha + (b.alpha - a.alpha) * e
-                      val sm = a.small + (b.small - a.small) * e
-                      if (alpha <= 0.01f) continue
-                      drawLine(canvas, big(k), bigPaint, cy, alpha * (1f - sm))
-                      drawLine(canvas, small(k), smallPaint, cy, alpha * sm)
+
+                  fun draw(text: String, paint: TextPaint, maxLines: Int, centerY: Float, alpha: Float) {
+                      val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, w)
+                          .setAlignment(align)
+                          .setIncludePad(false)
+                          .setMaxLines(maxLines)
+                          .setEllipsize(TextUtils.TruncateAt.END)
+                          .build()
+                      paint.alpha = (255f * alpha).toInt()
+                      canvas.save()
+                      canvas.translate(0f, centerY - layout.height / 2f)
+                      layout.draw(canvas)
+                      canvas.restore()
+                  }
+
+                  lines.getOrNull(idx - 1)?.let {
+                      draw(it.text, smallPaint, 1, top + smallLine / 2f, DIM_ALPHA)
+                  }
+                  draw(lines[idx].text, bigPaint, 2, top + smallLine + gap + bigLine, 1f)
+                  lines.getOrNull(idx + 1)?.let {
+                      draw(it.text, smallPaint, 1, top + smallLine + gap + 2f * bigLine + gap + smallLine / 2f, DIM_ALPHA)
                   }
                   return bmp
-              }
-
-              private fun drawLine(canvas: Canvas, layout: StaticLayout, paint: TextPaint, cy: Float, alpha: Float) {
-                  if (alpha <= 0.01f) return
-                  paint.alpha = (alpha.coerceIn(0f, 1f) * 255f).toInt()
-                  canvas.save()
-                  canvas.translate(0f, cy - layout.height / 2f)
-                  layout.draw(canvas)
-                  canvas.restore()
-              }
-
-              private fun ease(x: Float): Float {
-                  val v = x.coerceIn(0f, 1f)
-                  return if (v < 0.5f) {
-                      4f * v * v * v
-                  } else {
-                      val u = -2f * v + 2f
-                      1f - u * u * u / 2f
-                  }
               }
           }
           __END_OF_FILE__
@@ -574,7 +570,6 @@ jobs:
           import android.media.session.PlaybackState
           import android.os.SystemClock
           import android.service.notification.NotificationListenerService
-          import androidx.glance.appwidget.updateAll
           import kotlinx.coroutines.CoroutineScope
           import kotlinx.coroutines.Dispatchers
           import kotlinx.coroutines.Job
@@ -595,15 +590,10 @@ jobs:
               private var currentKey: String? = null
               private var uriTriedKey: String? = null
               private var durationMs: Long = 0L
-              private var lyrics: List<LyricLine>? = null
-
-              private var shownIndex = -1
-              private var animating = false
 
               private var lyricsJob: Job? = null
               private var artJob: Job? = null
               private var tickerJob: Job? = null
-              private var specJob: Job? = null
 
               private val sessionsListener =
                   MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
@@ -612,13 +602,6 @@ jobs:
 
               override fun onListenerConnected() {
                   super.onListenerConnected()
-
-                  specJob?.cancel()
-                  specJob = scope.launch {
-                      PlayerStore.spec.collect {
-                          if (!animating && shownIndex >= 0) pushFrame(shownIndex, 0f)
-                      }
-                  }
 
                   val sm = getSystemService(MediaSessionManager::class.java)
                   sessionManager = sm
@@ -701,9 +684,8 @@ jobs:
 
                   if (chosen == null) {
                       currentKey = null
-                      lyrics = null
-                      shownIndex = -1
-                      animating = false
+                      PlayerStore.lyrics = null
+                      PlayerStore.shownIndex = -1
                       lyricsJob?.cancel()
                       artJob?.cancel()
                       tickerJob?.cancel()
@@ -725,12 +707,13 @@ jobs:
 
                   if (key != currentKey) {
                       currentKey = key
-                      lyrics = null
-                      shownIndex = -1
-                      animating = false
+                      PlayerStore.lyrics = null
+                      PlayerStore.shownIndex = -1
                       tickerJob?.cancel()
                       artJob?.cancel()
-                      val art = md?.let { directArt(it) }?.let { ArtBlur.blurOrNull(it) }
+                      val direct = md?.let { directArt(it) }
+                      val art = direct?.let { ArtBlur.blurOrNull(it) }
+                      val cover = direct?.let { ArtCover.makeOrNull(it) }
                       push(
                           PlayerState(
                               title = title.ifBlank { "Unknown track" },
@@ -738,9 +721,9 @@ jobs:
                               packageName = chosen.packageName,
                               isPlaying = playing,
                               art = art,
+                              cover = cover,
                               lyricsStatus = LyricsStatus.LOADING,
-                              lyricFrame = null,
-                              progress = 0f,
+                              progress = 0,
                           ),
                       )
                       if (art == null) {
@@ -750,13 +733,14 @@ jobs:
                       loadLyrics(key, title, artist, duration)
                       restartTicker()
                   } else {
-                      val s = PlayerStore.flow.value
+                      val s = PlayerStore.state
                       if (s != null) {
                           var next = s.copy(isPlaying = playing)
                           if (s.art == null) {
-                              val art = md?.let { directArt(it) }?.let { ArtBlur.blurOrNull(it) }
+                              val direct = md?.let { directArt(it) }
+                              val art = direct?.let { ArtBlur.blurOrNull(it) }
                               if (art != null) {
-                                  next = next.copy(art = art)
+                                  next = next.copy(art = art, cover = direct?.let { ArtCover.makeOrNull(it) })
                               } else if (uriTriedKey != key) {
                                   uriTriedKey = key
                                   loadArtFromUri(key, md)
@@ -764,7 +748,7 @@ jobs:
                           }
                           push(next)
                       }
-                      if (!animating) restartTicker()
+                      restartTicker()
                   }
               }
 
@@ -785,7 +769,7 @@ jobs:
                       val bmp = withContext(Dispatchers.IO) { ArtLoader.load(applicationContext, uri) }
                       if (bmp == null || key != currentKey) return@launch
                       val blurred = ArtBlur.blurOrNull(bmp) ?: return@launch
-                      PlayerStore.flow.value?.let { push(it.copy(art = blurred)) }
+                      PlayerStore.state?.let { push(it.copy(art = blurred, cover = ArtCover.makeOrNull(bmp))) }
                   }
               }
 
@@ -794,14 +778,14 @@ jobs:
                   lyricsJob = scope.launch {
                       val found = withContext(Dispatchers.IO) { LyricsRepository.fetch(title, artist, durationMs) }
                       if (key != currentKey) return@launch
-                      val s = PlayerStore.flow.value ?: return@launch
+                      val s = PlayerStore.state ?: return@launch
                       if (found.isNullOrEmpty()) {
-                          lyrics = null
-                          push(s.copy(lyricsStatus = LyricsStatus.NONE, lyricFrame = null))
+                          PlayerStore.lyrics = null
+                          push(s.copy(lyricsStatus = LyricsStatus.NONE))
                       } else {
-                          lyrics = found
-                          shownIndex = -1
-                          push(s.copy(lyricsStatus = LyricsStatus.FOUND, lyricFrame = null))
+                          PlayerStore.lyrics = found
+                          PlayerStore.shownIndex = -1
+                          push(s.copy(lyricsStatus = LyricsStatus.FOUND))
                           restartTicker()
                       }
                   }
@@ -833,40 +817,10 @@ jobs:
                   return ans
               }
 
-              private fun pushFrame(from: Int, t: Float) {
-                  val ls = lyrics ?: return
-                  val spec = PlayerStore.spec.value ?: return
-                  val bmp = LyricsRenderer.render(ls, from, t, spec, resources.displayMetrics.density)
-                  val s = PlayerStore.flow.value ?: return
-                  push(s.copy(lyricFrame = bmp))
-              }
-
-              private fun showSteady(idx: Int) {
-                  shownIndex = idx
-                  pushFrame(idx, 0f)
-              }
-
-              private suspend fun animateTo(target: Int) {
-                  val from = shownIndex
-                  animating = true
-                  try {
-                      val start = SystemClock.uptimeMillis()
-                      while (true) {
-                          val t = ((SystemClock.uptimeMillis() - start).toFloat() / ANIM_MS).coerceIn(0f, 1f)
-                          pushFrame(from, t)
-                          if (t >= 1f) break
-                          delay(32)
-                      }
-                      shownIndex = target
-                  } finally {
-                      animating = false
-                  }
-              }
-
               private fun updateProgress(pos: Long) {
-                  val s = PlayerStore.flow.value ?: return
-                  val p = if (durationMs > 0) (pos.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
-                  val q = (p * 200f).toInt() / 200f
+                  val s = PlayerStore.state ?: return
+                  val p = if (durationMs > 0) (pos.toFloat() * 1000f / durationMs).toInt().coerceIn(0, 1000) else 0
+                  val q = p / 2 * 2
                   if (q != s.progress) push(s.copy(progress = q))
               }
 
@@ -880,17 +834,13 @@ jobs:
                           val pos = positionMs(c)
                           updateProgress(pos)
 
-                          var wait = 1500L
-                          val ls = lyrics
+                          var wait = 500L
+                          val ls = PlayerStore.lyrics
                           if (!ls.isNullOrEmpty()) {
                               val target = lineIndex(ls, pos + START_LEAD_MS)
-                              if (target != shownIndex) {
-                                  if (playing && shownIndex >= 0 && target == shownIndex + 1) {
-                                      animateTo(target)
-                                  } else {
-                                      showSteady(target)
-                                  }
-                                  continue // read the position again
+                              if (target != PlayerStore.shownIndex) {
+                                  PlayerStore.shownIndex = target
+                                  WidgetRenderer.showLyric(applicationContext)
                               }
                               val nextStart = ls.getOrNull(target + 1)?.timeMs
                               if (nextStart != null && playing) {
@@ -905,330 +855,49 @@ jobs:
               }
 
               private fun push(state: PlayerState?) {
-                  if (PlayerStore.flow.value == state) return
-                  PlayerStore.flow.value = state
-                  scope.launch { MusicWidget().updateAll(applicationContext) }
+                  val old = PlayerStore.state
+                  if (old == state) return
+                  PlayerStore.state = state
+                  if (old != null && state != null && old.copy(progress = state.progress) == state) {
+                      WidgetRenderer.updateProgress(applicationContext, state.progress)
+                  } else {
+                      WidgetRenderer.updateAll(applicationContext)
+                  }
               }
 
               private companion object {
-                  const val START_LEAD_MS = 300L
-                  const val ANIM_MS = 450L
+                  const val START_LEAD_MS = 350L
               }
           }
           __END_OF_FILE__
-          cat > "$P/app/src/main/java/com/example/musicwidget/MusicWidget.kt" <<'__END_OF_FILE__'
+          cat > "$P/app/src/main/java/com/example/musicwidget/MusicWidgetProvider.kt" <<'__END_OF_FILE__'
           package com.example.musicwidget
 
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
           import android.content.Context
-          import android.content.Intent
-          import androidx.compose.runtime.Composable
-          import androidx.compose.runtime.collectAsState
-          import androidx.compose.runtime.getValue
-          import androidx.compose.ui.graphics.Color
-          import androidx.compose.ui.unit.Dp
-          import androidx.compose.ui.unit.DpSize
-          import androidx.compose.ui.unit.dp
-          import androidx.compose.ui.unit.sp
-          import androidx.glance.GlanceId
-          import androidx.glance.GlanceModifier
-          import androidx.glance.Image
-          import androidx.glance.ImageProvider
-          import androidx.glance.LocalSize
-          import androidx.glance.action.*
-          import androidx.glance.appwidget.GlanceAppWidget
-          import androidx.glance.appwidget.SizeMode
-          import androidx.glance.appwidget.action.*
-          import androidx.glance.appwidget.appWidgetBackground
-          import androidx.glance.appwidget.cornerRadius
-          import androidx.glance.appwidget.provideContent
-          import androidx.glance.background
-          import androidx.glance.layout.*
-          import androidx.glance.text.*
-          import androidx.glance.unit.ColorProvider
+          import android.os.Bundle
 
-          class MusicWidget : GlanceAppWidget() {
+          class MusicWidgetProvider : AppWidgetProvider() {
 
-              override val sizeMode: SizeMode = SizeMode.Exact
-
-              override suspend fun provideGlance(context: Context, id: GlanceId) {
-                  provideContent {
-                      val state by PlayerStore.flow.collectAsState()
-                      WidgetContent(context, state)
-                  }
-              }
-          }
-
-          private val Bright = Color.White
-          private val Dim = Color.White.copy(alpha = 0.55f)
-
-          private fun textStyle(sizeSp: Int, bold: Boolean, color: Color, align: TextAlign = TextAlign.Start) = TextStyle(
-              color = ColorProvider(color),
-              fontSize = sizeSp.sp,
-              fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
-              textAlign = align,
-          )
-
-          private fun wideLeftWidth(size: DpSize): Dp = maxOf(size.width * 0.42f, 112.dp)
-
-          @Composable
-          private fun WidgetContent(context: Context, state: PlayerState?) {
-              val size = LocalSize.current
-              val root = GlanceModifier.fillMaxSize().appWidgetBackground().cornerRadius(24.dp)
-
-              if (state == null) {
-                  IdleContent(context, root)
-                  return
+              override fun onUpdate(context: Context?, appWidgetManager: AppWidgetManager?, appWidgetIds: IntArray?) {
+                  if (context == null || appWidgetManager == null || appWidgetIds == null) return
+                  for (id in appWidgetIds) WidgetRenderer.updateOne(context, appWidgetManager, id)
               }
 
-              val big = size.width >= 240.dp && size.height >= 100.dp
-              val tall = big && size.height >= 180.dp
-              val short = !big && size.height < 80.dp
-
-              val smallLyricHeight = size.height - 134.dp
-              val smallHasLyrics = !big && !short && smallLyricHeight >= 30.dp
-
-              PlayerStore.spec.value = when {
-                  tall -> LyricSpec((size.width - 30.dp).value, (size.height - 124.dp).value, 20f, 13f, true)
-                  big -> LyricSpec(
-                      (size.width - 24.dp - wideLeftWidth(size) - 12.dp).value,
-                      (size.height - 26.dp).value,
-                      15f,
-                      11f,
-                      false,
-                  )
-                  smallHasLyrics -> LyricSpec((size.width - 26.dp).value, (smallLyricHeight - 4.dp).value, 12f, 10f, false)
-                  else -> null
-              }
-
-              val openPlayer = context.packageManager.getLaunchIntentForPackage(state.packageName)
-                  ?: Intent(context, MainActivity::class.java)
-              val art = state.art
-
-              Box(
-                  modifier = root.clickable(actionStartActivity(openPlayer)),
-                  contentAlignment = Alignment.TopStart,
+              override fun onAppWidgetOptionsChanged(
+                  context: Context?,
+                  appWidgetManager: AppWidgetManager?,
+                  appWidgetId: Int,
+                  newOptions: Bundle?,
               ) {
-                  if (art != null) {
-                      Image(
-                          provider = ImageProvider(art),
-                          contentDescription = null,
-                          modifier = GlanceModifier.fillMaxSize(),
-                          contentScale = ContentScale.Crop,
-                      )
-                  } else {
-                      Box(modifier = GlanceModifier.fillMaxSize().background(ColorProvider(Color(0xFF24242B)))) {}
-                  }
-
-                  when {
-                      tall -> TallLayout(state)
-                      big -> WideLayout(state, size)
-                      short -> ShortLayout(state)
-                      else -> SmallLayout(state, size, smallHasLyrics)
-                  }
+                  if (context == null || appWidgetManager == null) return
+                  WidgetRenderer.updateOne(context, appWidgetManager, appWidgetId)
               }
-          }
 
-          @Composable
-          private fun IdleContent(context: Context, root: GlanceModifier) {
-              Box(
-                  modifier = root
-                      .background(ImageProvider(R.drawable.glass_bg))
-                      .clickable(actionStartActivity(Intent(context, MainActivity::class.java))),
-                  contentAlignment = Alignment.Center,
-              ) {
-                  Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                      Image(
-                          provider = ImageProvider(R.drawable.ic_music_note),
-                          contentDescription = null,
-                          modifier = GlanceModifier.size(28.dp),
-                      )
-                      Spacer(modifier = GlanceModifier.height(4.dp))
-                      Text(
-                          text = "Nothing playing",
-                          style = textStyle(13, true, Bright, TextAlign.Center),
-                      )
-                  }
+              override fun onDeleted(context: Context?, appWidgetIds: IntArray?) {
+                  if (appWidgetIds != null) WidgetRenderer.forget(appWidgetIds)
               }
-          }
-
-          @Composable
-          private fun SmallLayout(state: PlayerState, size: DpSize, hasLyrics: Boolean) {
-              val avail = size.width - 24.dp
-              val middle = maxOf(minOf(avail * 0.38f, 52.dp, size.height - 76.dp), 28.dp)
-              val side = minOf(middle * 0.75f, (avail - middle - 8.dp) / 2f)
-
-              Column(modifier = GlanceModifier.fillMaxSize().padding(12.dp)) {
-                  Text(text = state.title, style = textStyle(16, true, Bright), maxLines = 1)
-                  Text(text = state.artist, style = textStyle(12, false, Dim), maxLines = 1)
-                  if (hasLyrics) {
-                      Box(
-                          modifier = GlanceModifier.fillMaxWidth().defaultWeight().padding(vertical = 2.dp),
-                          contentAlignment = Alignment.CenterStart,
-                      ) {
-                          LyricsView(state, centered = false)
-                      }
-                  } else {
-                      Spacer(modifier = GlanceModifier.defaultWeight())
-                  }
-                  ProgressBar(state.progress, avail)
-                  Spacer(modifier = GlanceModifier.height(8.dp))
-                  Controls(state.isPlaying, middle, side, GlanceModifier.fillMaxWidth(), centered = true)
-              }
-          }
-
-          @Composable
-          private fun ShortLayout(state: PlayerState) {
-              Row(
-                  modifier = GlanceModifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-              ) {
-                  Column(modifier = GlanceModifier.defaultWeight()) {
-                      Text(text = state.title, style = textStyle(13, true, Bright), maxLines = 1)
-                      Text(text = state.artist, style = textStyle(11, false, Dim), maxLines = 1)
-                  }
-                  PlayPauseButton(state.isPlaying, 36.dp)
-              }
-          }
-
-          @Composable
-          private fun WideLayout(state: PlayerState, size: DpSize) {
-              Row(
-                  modifier = GlanceModifier.fillMaxSize().padding(12.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-              ) {
-                  Column(modifier = GlanceModifier.width(wideLeftWidth(size)).fillMaxHeight()) {
-                      Text(text = state.title, style = textStyle(14, true, Bright), maxLines = 2)
-                      Text(text = state.artist, style = textStyle(12, false, Dim), maxLines = 1)
-                      Spacer(modifier = GlanceModifier.defaultWeight())
-                      Controls(state.isPlaying, 36.dp, 30.dp, GlanceModifier, centered = false)
-                  }
-                  Spacer(modifier = GlanceModifier.width(10.dp))
-                  Column(
-                      modifier = GlanceModifier.defaultWeight().fillMaxHeight(),
-                      verticalAlignment = Alignment.CenterVertically,
-                  ) {
-                      LyricsView(state, centered = false)
-                  }
-              }
-          }
-
-          @Composable
-          private fun TallLayout(state: PlayerState) {
-              Column(modifier = GlanceModifier.fillMaxSize().padding(14.dp)) {
-                  Text(text = state.title, style = textStyle(16, true, Bright), maxLines = 1)
-                  Text(text = state.artist, style = textStyle(13, false, Dim), maxLines = 1)
-                  Column(
-                      modifier = GlanceModifier.defaultWeight().fillMaxWidth(),
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalAlignment = Alignment.CenterHorizontally,
-                  ) {
-                      LyricsView(state, centered = true)
-                  }
-                  Controls(state.isPlaying, 48.dp, 40.dp, GlanceModifier.fillMaxWidth(), centered = true)
-              }
-          }
-
-          @Composable
-          private fun LyricsView(state: PlayerState, centered: Boolean) {
-              val align = if (centered) TextAlign.Center else TextAlign.Start
-              when (state.lyricsStatus) {
-                  LyricsStatus.LOADING ->
-                      Text(
-                          text = "Loading lyrics…",
-                          modifier = GlanceModifier.fillMaxWidth(),
-                          style = textStyle(12, false, Dim, align),
-                      )
-
-                  LyricsStatus.NONE ->
-                      Text(
-                          text = "No lyrics found",
-                          modifier = GlanceModifier.fillMaxWidth(),
-                          style = textStyle(12, false, Dim, align),
-                      )
-
-                  LyricsStatus.FOUND -> {
-                      val frame = state.lyricFrame
-                      if (frame != null) {
-                          Image(
-                              provider = ImageProvider(frame),
-                              contentDescription = null,
-                              modifier = GlanceModifier.fillMaxSize(),
-                              contentScale = ContentScale.Fit,
-                          )
-                      }
-                  }
-              }
-          }
-
-          @Composable
-          private fun ProgressBar(progress: Float, trackWidth: Dp) {
-              val filled = maxOf(trackWidth * progress.coerceIn(0f, 1f), 3.dp)
-              Box(
-                  modifier = GlanceModifier
-                      .fillMaxWidth()
-                      .height(4.dp)
-                      .cornerRadius(2.dp)
-                      .background(ColorProvider(Color.White.copy(alpha = 0.28f))),
-              ) {
-                  Box(
-                      modifier = GlanceModifier
-                          .width(filled)
-                          .fillMaxHeight()
-                          .background(ColorProvider(Color.White)),
-                  ) {}
-              }
-          }
-
-          @Composable
-          private fun Controls(isPlaying: Boolean, middle: Dp, side: Dp, modifier: GlanceModifier, centered: Boolean) {
-              Row(
-                  modifier = modifier,
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start,
-              ) {
-                  CircleButton(R.drawable.ic_prev, "Previous", side, actionRunCallback<PrevAction>(), filled = false)
-                  Spacer(modifier = GlanceModifier.width(4.dp))
-                  PlayPauseButton(isPlaying, middle)
-                  Spacer(modifier = GlanceModifier.width(4.dp))
-                  CircleButton(R.drawable.ic_next, "Next", side, actionRunCallback<NextAction>(), filled = false)
-              }
-          }
-
-          @Composable
-          private fun PlayPauseButton(isPlaying: Boolean, size: Dp) {
-              CircleButton(
-                  iconRes = if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play,
-                  description = if (isPlaying) "Pause" else "Play",
-                  size = size,
-                  onClick = actionRunCallback<PlayPauseAction>(),
-                  filled = true,
-              )
-          }
-
-          @Composable
-          private fun CircleButton(iconRes: Int, description: String, size: Dp, onClick: Action, filled: Boolean) {
-              val base = GlanceModifier.size(size)
-              val shaped = if (filled) base.background(ImageProvider(R.drawable.btn_circle)) else base
-              Box(
-                  modifier = shaped.clickable(onClick),
-                  contentAlignment = Alignment.Center,
-              ) {
-                  Image(
-                      provider = ImageProvider(iconRes),
-                      contentDescription = description,
-                      modifier = GlanceModifier.size(size * 0.55f),
-                  )
-              }
-          }
-          __END_OF_FILE__
-          cat > "$P/app/src/main/java/com/example/musicwidget/MusicWidgetReceiver.kt" <<'__END_OF_FILE__'
-          package com.example.musicwidget
-
-          import androidx.glance.appwidget.GlanceAppWidget
-          import androidx.glance.appwidget.GlanceAppWidgetReceiver
-
-          class MusicWidgetReceiver : GlanceAppWidgetReceiver() {
-              override val glanceAppWidget: GlanceAppWidget = MusicWidget()
           }
           __END_OF_FILE__
           cat > "$P/app/src/main/java/com/example/musicwidget/PlayerState.kt" <<'__END_OF_FILE__'
@@ -1236,7 +905,6 @@ jobs:
 
           import android.graphics.Bitmap
           import android.media.session.MediaController
-          import kotlinx.coroutines.flow.MutableStateFlow
 
           enum class LyricsStatus { LOADING, FOUND, NONE }
 
@@ -1246,9 +914,9 @@ jobs:
               val packageName: String,
               val isPlaying: Boolean,
               val art: Bitmap?,
+              val cover: Bitmap?,
               val lyricsStatus: LyricsStatus,
-              val lyricFrame: Bitmap?,
-              val progress: Float,
+              val progress: Int,
           )
 
           data class LyricSpec(
@@ -1260,44 +928,426 @@ jobs:
           )
 
           object PlayerStore {
-              val flow = MutableStateFlow<PlayerState?>(null)
-              val spec = MutableStateFlow<LyricSpec?>(null)
+              @Volatile
+              var state: PlayerState? = null
 
               @Volatile
               var controller: MediaController? = null
+
+              @Volatile
+              var lyrics: List<LyricLine>? = null
+
+              @Volatile
+              var shownIndex: Int = -1
           }
           __END_OF_FILE__
-          cat > "$P/app/src/main/java/com/example/musicwidget/TransportActions.kt" <<'__END_OF_FILE__'
+          cat > "$P/app/src/main/java/com/example/musicwidget/TransportReceiver.kt" <<'__END_OF_FILE__'
           package com.example.musicwidget
 
+          import android.content.BroadcastReceiver
           import android.content.Context
+          import android.content.Intent
           import android.media.session.PlaybackState
-          import androidx.glance.GlanceId
-          import androidx.glance.action.ActionParameters
-          import androidx.glance.appwidget.action.ActionCallback
 
-          class PlayPauseAction : ActionCallback {
-              override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-                  val c = PlayerStore.controller ?: return
-                  if (c.playbackState?.state == PlaybackState.STATE_PLAYING) {
-                      c.transportControls.pause()
-                  } else {
-                      c.transportControls.play()
+          class TransportReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val controller = PlayerStore.controller ?: return
+                  val controls = controller.transportControls
+                  when (intent.action) {
+                      WidgetRenderer.ACTION_PLAY_PAUSE -> {
+                          if (controller.playbackState?.state == PlaybackState.STATE_PLAYING) {
+                              controls.pause()
+                          } else {
+                              controls.play()
+                          }
+                      }
+                      WidgetRenderer.ACTION_NEXT -> controls.skipToNext()
+                      WidgetRenderer.ACTION_PREV -> controls.skipToPrevious()
                   }
               }
           }
+          __END_OF_FILE__
+          cat > "$P/app/src/main/java/com/example/musicwidget/WidgetRenderer.kt" <<'__END_OF_FILE__'
+          package com.example.musicwidget
 
-          class NextAction : ActionCallback {
-              override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-                  PlayerStore.controller?.transportControls?.skipToNext()
+          import android.app.PendingIntent
+          import android.appwidget.AppWidgetManager
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.content.res.Configuration
+          import android.graphics.Bitmap
+          import android.util.TypedValue
+          import android.view.View
+          import android.widget.RemoteViews
+
+          object WidgetRenderer {
+
+              const val ACTION_PLAY_PAUSE = "com.example.musicwidget.PLAY_PAUSE"
+              const val ACTION_NEXT = "com.example.musicwidget.NEXT"
+              const val ACTION_PREV = "com.example.musicwidget.PREV"
+
+              private enum class Mode { TINY, STRIP, COLUMN, WIDE, TALL }
+
+              private class Info(
+                  val layout: Int,
+                  val spec: LyricSpec?,
+                  val hasProgress: Boolean,
+                  var displayed: Int,
+              )
+
+              private val infos = HashMap<Int, Info>()
+
+              private val DP = TypedValue.COMPLEX_UNIT_DIP
+
+              private fun RemoteViews.size(id: Int, w: Float, h: Float) {
+                  setViewLayoutWidth(id, w, DP)
+                  setViewLayoutHeight(id, h, DP)
+              }
+
+              private fun RemoteViews.show(id: Int, visible: Boolean) {
+                  setViewVisibility(id, if (visible) View.VISIBLE else View.GONE)
+              }
+
+              private fun RemoteViews.padding(id: Int, density: Float, l: Float, t: Float, r: Float, b: Float) {
+                  setViewPadding(id, (l * density).toInt(), (t * density).toInt(), (r * density).toInt(), (b * density).toInt())
+              }
+
+              private fun transport(ctx: Context, action: String): PendingIntent {
+                  val intent = Intent(ctx, TransportReceiver::class.java).setAction(action)
+                  return PendingIntent.getBroadcast(
+                      ctx, action.hashCode(), intent,
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                  )
+              }
+
+              private fun openPlayer(ctx: Context, pkg: String?): PendingIntent {
+                  val launch = pkg?.let { ctx.packageManager.getLaunchIntentForPackage(it) }
+                      ?: Intent(ctx, MainActivity::class.java)
+                  launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  return PendingIntent.getActivity(
+                      ctx, 0, launch,
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                  )
+              }
+
+              fun updateAll(ctx: Context) {
+                  val mgr = AppWidgetManager.getInstance(ctx)
+                  val ids = mgr.getAppWidgetIds(ComponentName(ctx, MusicWidgetProvider::class.java))
+                  for (id in ids) updateOne(ctx, mgr, id)
+              }
+
+              fun forget(ids: IntArray) {
+                  for (id in ids) infos.remove(id)
+              }
+
+              fun updateOne(ctx: Context, mgr: AppWidgetManager, id: Int) {
+                  val density = ctx.resources.displayMetrics.density
+                  val opts = mgr.getAppWidgetOptions(id)
+                  val landscape = ctx.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                  val rawW = opts.getInt(
+                      if (landscape) AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH else AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH,
+                  )
+                  val rawH = opts.getInt(
+                      if (landscape) AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT else AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT,
+                  )
+                  val w = if (rawW > 0) rawW.toFloat() else 160f
+                  val h = if (rawH > 0) rawH.toFloat() else 160f
+
+                  val state = PlayerStore.state
+                  val views: RemoteViews
+                  val info: Info
+                  val previous = infos[id]?.displayed ?: 0
+
+                  if (state == null) {
+                      views = RemoteViews(ctx.packageName, R.layout.widget_idle)
+                      views.show(R.id.idle_text, w >= 100f && h >= 70f)
+                      views.setOnClickPendingIntent(android.R.id.background, openPlayer(ctx, null))
+                      info = Info(R.layout.widget_idle, null, false, previous)
+                  } else {
+                      val built = build(ctx, state, w, h, density, previous)
+                      views = built.first
+                      info = built.second
+                  }
+                  views.setViewOutlinePreferredRadius(android.R.id.background, 24f, DP)
+                  infos[id] = info
+                  try {
+                      mgr.updateAppWidget(id, views)
+                  } catch (e: Exception) {
+                  }
+              }
+
+              fun updateProgress(ctx: Context, permille: Int) {
+                  val mgr = AppWidgetManager.getInstance(ctx)
+                  for ((id, info) in infos) {
+                      if (!info.hasProgress) continue
+                      val rv = RemoteViews(ctx.packageName, info.layout)
+                      rv.setProgressBar(R.id.progress, 1000, permille, false)
+                      try {
+                          mgr.partiallyUpdateAppWidget(id, rv)
+                      } catch (e: Exception) {
+                      }
+                  }
+              }
+
+              fun showLyric(ctx: Context) {
+                  val lines = PlayerStore.lyrics ?: return
+                  val idx = PlayerStore.shownIndex
+                  if (idx < 0) return
+                  val mgr = AppWidgetManager.getInstance(ctx)
+                  val density = ctx.resources.displayMetrics.density
+                  for ((id, info) in infos) {
+                      val spec = info.spec ?: continue
+                      val bmp = LyricsRenderer.renderBlock(lines, idx, spec, density) ?: continue
+                      val hidden = 1 - info.displayed
+                      val rv = RemoteViews(ctx.packageName, info.layout)
+                      rv.setImageViewBitmap(if (hidden == 0) R.id.lyric_a else R.id.lyric_b, bmp)
+                      rv.setDisplayedChild(R.id.lyric_flipper, hidden)
+                      try {
+                          mgr.partiallyUpdateAppWidget(id, rv)
+                          info.displayed = hidden
+                      } catch (e: Exception) {
+                      }
+                  }
+              }
+
+              private fun pickLyricSpec(
+                  candidates: List<Pair<Float, Float>>,
+                  areaW: Float,
+                  areaH: Float,
+                  centered: Boolean,
+              ): LyricSpec? {
+                  if (areaW < 60f) return null
+                  for ((big, small) in candidates) {
+                      val block = LyricsRenderer.blockHeightDp(big, small)
+                      if (block <= areaH) return LyricSpec(areaW, block, big, small, centered)
+                  }
+                  return null
+              }
+
+              private val WIDE_SIZES = listOf(19f to 12f, 15f to 11f, 13f to 10f)
+              private val TALL_SIZES = listOf(22f to 13f, 19f to 12f, 16f to 11f, 13f to 10f)
+
+              private fun build(
+                  ctx: Context,
+                  st: PlayerState,
+                  w: Float,
+                  h: Float,
+                  density: Float,
+                  displayed: Int,
+              ): Pair<RemoteViews, Info> {
+                  val screenDp = ctx.resources.displayMetrics.widthPixels / density
+                  val wideMin = minOf(screenDp * 0.7f, 300f)
+
+                  var mode = when {
+                      h < 130f && w < 120f -> Mode.TINY
+                      h < 130f -> Mode.STRIP
+                      w < 120f -> Mode.COLUMN
+                      w >= wideMin && h >= 240f -> Mode.TALL
+                      w >= wideMin -> Mode.WIDE
+                      else -> Mode.COLUMN
+                  }
+
+                  var spec: LyricSpec? = null
+                  var leftW = 0f
+                  if (mode == Mode.WIDE) {
+                      leftW = maxOf(w * 0.42f, 120f)
+                      spec = pickLyricSpec(WIDE_SIZES, w - 24f - leftW - 10f, h - 26f, false)
+                  } else if (mode == Mode.TALL) {
+                      spec = pickLyricSpec(TALL_SIZES, w - 28f, h - 142f, true)
+                  }
+                  if ((mode == Mode.WIDE || mode == Mode.TALL) && spec == null) mode = Mode.COLUMN
+
+                  val layout = when (mode) {
+                      Mode.TINY -> R.layout.widget_tiny
+                      Mode.STRIP -> R.layout.widget_strip
+                      Mode.COLUMN -> R.layout.widget_column
+                      Mode.WIDE -> R.layout.widget_wide
+                      Mode.TALL -> R.layout.widget_tall
+                  }
+                  val views = RemoteViews(ctx.packageName, layout)
+
+                  if (st.art != null) {
+                      views.show(R.id.art, true)
+                      views.setImageViewBitmap(R.id.art, st.art)
+                  } else {
+                      views.show(R.id.art, false)
+                  }
+                  views.setOnClickPendingIntent(android.R.id.background, openPlayer(ctx, st.packageName))
+
+                  when (mode) {
+                      Mode.TINY -> tiny(ctx, views, st, w, h)
+                      Mode.STRIP -> strip(ctx, views, st, w, h, density)
+                      Mode.COLUMN -> column(ctx, views, st, w, h, density)
+                      Mode.WIDE -> wide(ctx, views, st, w, h, density, leftW, spec!!)
+                      Mode.TALL -> tall(ctx, views, st, h, density, spec!!)
+                  }
+
+                  val hasProgress = mode != Mode.TINY && !(mode == Mode.STRIP && h < 50f)
+                  if (hasProgress) views.setProgressBar(R.id.progress, 1000, st.progress, false)
+
+                  if (spec != null) {
+                      views.size(R.id.lyric_flipper, spec.widthDp, spec.heightDp)
+                      val found = st.lyricsStatus == LyricsStatus.FOUND
+                      views.show(R.id.lyric_flipper, found)
+                      views.show(R.id.lyric_status, !found)
+                      if (!found) {
+                          views.setTextViewText(
+                              R.id.lyric_status,
+                              if (st.lyricsStatus == LyricsStatus.LOADING) "Looking for lyrics…" else "No synced lyrics found",
+                          )
+                      } else {
+                          val lines = PlayerStore.lyrics
+                          val idx = PlayerStore.shownIndex
+                          if (lines != null && idx >= 0) {
+                              val bmp: Bitmap? = LyricsRenderer.renderBlock(lines, idx, spec, density)
+                              if (bmp != null) {
+                                  views.setImageViewBitmap(if (displayed == 0) R.id.lyric_a else R.id.lyric_b, bmp)
+                              }
+                          }
+                          views.setDisplayedChild(R.id.lyric_flipper, displayed)
+                      }
+                  }
+                  return views to Info(layout, if (spec != null && st.lyricsStatus == LyricsStatus.FOUND) spec else null, hasProgress, displayed)
+              }
+
+              private fun controls(
+                  ctx: Context,
+                  views: RemoteViews,
+                  st: PlayerState,
+                  mid: Float,
+                  side: Float,
+              ) {
+                  views.size(R.id.play, mid, mid)
+                  views.setImageViewResource(R.id.play, if (st.isPlaying) R.drawable.ic_pause_btn else R.drawable.ic_play_btn)
+                  views.setOnClickPendingIntent(R.id.play, transport(ctx, ACTION_PLAY_PAUSE))
+                  val sides = side >= 20f
+                  views.show(R.id.prev, sides)
+                  views.show(R.id.next, sides)
+                  if (sides) {
+                      views.size(R.id.prev, side, side)
+                      views.size(R.id.next, side, side)
+                      views.setOnClickPendingIntent(R.id.prev, transport(ctx, ACTION_PREV))
+                      views.setOnClickPendingIntent(R.id.next, transport(ctx, ACTION_NEXT))
+                  }
+              }
+
+              private fun texts(views: RemoteViews, st: PlayerState, titleSp: Float, artistSp: Float, titleLines: Int, showArtist: Boolean) {
+                  views.setTextViewText(R.id.title, st.title)
+                  views.setTextViewTextSize(R.id.title, TypedValue.COMPLEX_UNIT_SP, titleSp)
+                  views.setInt(R.id.title, "setMaxLines", titleLines)
+                  val artist = showArtist && st.artist.isNotBlank()
+                  views.show(R.id.artist, artist)
+                  if (artist) {
+                      views.setTextViewText(R.id.artist, st.artist)
+                      views.setTextViewTextSize(R.id.artist, TypedValue.COMPLEX_UNIT_SP, artistSp)
+                  }
+              }
+
+              private fun tiny(ctx: Context, views: RemoteViews, st: PlayerState, w: Float, h: Float) {
+                  val size = (minOf(w, h) * 0.7f).coerceIn(28f, 44f)
+                  controls(ctx, views, st, size, 0f)
+              }
+
+              private fun strip(ctx: Context, views: RemoteViews, st: PlayerState, w: Float, h: Float, density: Float) {
+                  val play = (h * 0.5f).coerceIn(30f, 42f)
+                  val side = if (w >= 230f) play * 0.78f else 0f
+                  controls(ctx, views, st, play, side)
+                  texts(views, st, 14f, 11f, 1, h >= 58f)
+                  views.padding(R.id.content, density, 12f, 6f, 12f, if (h >= 50f) 10f else 6f)
+                  views.show(R.id.progress, h >= 50f)
+              }
+
+              private fun column(ctx: Context, views: RemoteViews, st: PlayerState, w: Float, h: Float, density: Float) {
+                  val narrow = w < 120f
+                  val pad = if (narrow) 8f else 12f
+                  val availW = w - 2f * pad
+                  val availH = h - 2f * pad
+                  views.padding(R.id.content, density, pad, pad, pad, pad)
+
+                  val titleSp = when {
+                      availW < 80f -> 12f
+                      availW >= 140f && availH >= 150f -> 16f
+                      else -> 15f
+                  }
+                  val artistSp = if (availW < 80f) 10f else 12f
+                  val titleLines = when {
+                      narrow && availH >= 200f -> 3
+                      narrow && availH >= 120f -> 2
+                      !narrow && availH >= 150f -> 2
+                      else -> 1
+                  }
+                  val hasArtist = st.artist.isNotBlank()
+                  val textH = titleLines * titleSp * 1.25f + (if (hasArtist) artistSp * 1.25f + 2f else 0f)
+
+                  val showSides = availW >= 86f
+                  var mid = if (showSides) minOf(availW * 0.38f, 52f) else minOf(availW * 0.6f, 44f)
+                  mid = mid.coerceAtMost(availH - textH - 21f).coerceAtLeast(if (showSides) 26f else 28f)
+                  val side = if (showSides) minOf(mid * 0.75f, (availW - mid - 14f) / 2f) else 0f
+
+                  val coverRoom = availH - textH - mid - 21f - 8f
+                  val cover = minOf(availW, coverRoom, 140f)
+                  val showCover = st.cover != null && cover >= 56f
+                  views.show(R.id.cover, showCover)
+                  if (showCover) {
+                      views.size(R.id.cover, cover, cover)
+                      views.setImageViewBitmap(R.id.cover, st.cover)
+                  }
+
+                  texts(views, st, titleSp, artistSp, titleLines, true)
+                  controls(ctx, views, st, mid, side)
+              }
+
+              private fun wide(ctx: Context, views: RemoteViews, st: PlayerState, w: Float, h: Float, density: Float, leftW: Float, spec: LyricSpec) {
+                  views.size(R.id.left, leftW, h - 26f)
+                  val titleLines = if (h >= 150f) 2 else 1
+                  texts(views, st, 15f, 12f, titleLines, true)
+                  val mid = 36f
+                  val side = minOf(30f, (leftW - mid - 18f) / 2f)
+                  controls(ctx, views, st, mid, side)
+              }
+
+              private fun tall(ctx: Context, views: RemoteViews, st: PlayerState, h: Float, density: Float, spec: LyricSpec) {
+                  texts(views, st, 17f, 13f, 1, true)
+                  controls(ctx, views, st, 48f, 36f)
               }
           }
-
-          class PrevAction : ActionCallback {
-              override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-                  PlayerStore.controller?.transportControls?.skipToPrevious()
-              }
-          }
+          __END_OF_FILE__
+          cat > "$P/app/src/main/res/anim/lyric_in.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <set xmlns:android="http://schemas.android.com/apk/res/android"
+              android:interpolator="@android:interpolator/fast_out_slow_in">
+              <translate
+                  android:fromYDelta="41%"
+                  android:toYDelta="0%"
+                  android:duration="460" />
+              <alpha
+                  android:fromAlpha="0.0"
+                  android:toAlpha="1.0"
+                  android:duration="460" />
+          </set>
+          __END_OF_FILE__
+          cat > "$P/app/src/main/res/anim/lyric_out.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <set xmlns:android="http://schemas.android.com/apk/res/android"
+              android:interpolator="@android:interpolator/fast_out_slow_in">
+              <translate
+                  android:fromYDelta="0%"
+                  android:toYDelta="-41%"
+                  android:duration="460" />
+              <alpha
+                  android:fromAlpha="1.0"
+                  android:toAlpha="0.0"
+                  android:duration="360" />
+          </set>
+          __END_OF_FILE__
+          cat > "$P/app/src/main/res/drawable/art_fallback.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <solid android:color="#FF24242B" />
+              <corners android:radius="24dp" />
+          </shape>
           __END_OF_FILE__
           cat > "$P/app/src/main/res/drawable/btn_circle.xml" <<'__END_OF_FILE__'
           <?xml version="1.0" encoding="utf-8"?>
@@ -1368,6 +1418,15 @@ jobs:
                   android:pathData="M6,18l8.5,-6L6,6v12zM16,6v12h2V6h-2z" />
           </vector>
           __END_OF_FILE__
+          cat > "$P/app/src/main/res/drawable/ic_next_btn.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <inset xmlns:android="http://schemas.android.com/apk/res/android"
+              android:drawable="@drawable/ic_next"
+              android:insetLeft="10%"
+              android:insetTop="10%"
+              android:insetRight="10%"
+              android:insetBottom="10%" />
+          __END_OF_FILE__
           cat > "$P/app/src/main/res/drawable/ic_pause.xml" <<'__END_OF_FILE__'
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp"
@@ -1378,6 +1437,15 @@ jobs:
                   android:fillColor="#FFFFFFFF"
                   android:pathData="M6,19h4V5H6v14zM14,5v14h4V5h-4z" />
           </vector>
+          __END_OF_FILE__
+          cat > "$P/app/src/main/res/drawable/ic_pause_btn.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <inset xmlns:android="http://schemas.android.com/apk/res/android"
+              android:drawable="@drawable/ic_pause"
+              android:insetLeft="28%"
+              android:insetTop="28%"
+              android:insetRight="28%"
+              android:insetBottom="28%" />
           __END_OF_FILE__
           cat > "$P/app/src/main/res/drawable/ic_play.xml" <<'__END_OF_FILE__'
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -1390,6 +1458,15 @@ jobs:
                   android:pathData="M8,5v14l11,-7z" />
           </vector>
           __END_OF_FILE__
+          cat > "$P/app/src/main/res/drawable/ic_play_btn.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <inset xmlns:android="http://schemas.android.com/apk/res/android"
+              android:drawable="@drawable/ic_play"
+              android:insetLeft="28%"
+              android:insetTop="28%"
+              android:insetRight="28%"
+              android:insetBottom="28%" />
+          __END_OF_FILE__
           cat > "$P/app/src/main/res/drawable/ic_prev.xml" <<'__END_OF_FILE__'
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="24dp"
@@ -1400,6 +1477,634 @@ jobs:
                   android:fillColor="#FFFFFFFF"
                   android:pathData="M6,6h2v12H6zM9.5,12l8.5,6V6z" />
           </vector>
+          __END_OF_FILE__
+          cat > "$P/app/src/main/res/drawable/ic_prev_btn.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <inset xmlns:android="http://schemas.android.com/apk/res/android"
+              android:drawable="@drawable/ic_prev"
+              android:insetLeft="10%"
+              android:insetTop="10%"
+              android:insetRight="10%"
+              android:insetBottom="10%" />
+          __END_OF_FILE__
+          cat > "$P/app/src/main/res/drawable/progress_bar.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:id="@android:id/background">
+                  <shape android:shape="rectangle">
+                      <solid android:color="#47FFFFFF" />
+                      <corners android:radius="2dp" />
+                  </shape>
+              </item>
+              <item android:id="@android:id/progress">
+                  <clip>
+                      <shape android:shape="rectangle">
+                          <solid android:color="#FFFFFFFF" />
+                          <corners android:radius="2dp" />
+                      </shape>
+                  </clip>
+              </item>
+          </layer-list>
+          __END_OF_FILE__
+          cat > "$P/app/src/main/res/drawable/scrim.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"
+              android:shape="rectangle">
+              <gradient
+                  android:angle="90"
+                  android:endColor="#00000000"
+                  android:startColor="#73000000" />
+          </shape>
+          __END_OF_FILE__
+          cat > "$P/app/src/main/res/layout/widget_column.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@android:id/background"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/art_fallback"
+              android:clipToOutline="true">
+
+              <ImageView
+                  android:id="@+id/art"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:contentDescription="@null"
+                  android:scaleType="centerCrop" />
+
+              <FrameLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:background="@drawable/scrim" />
+
+              <LinearLayout
+                  android:id="@+id/content"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:orientation="vertical"
+                  android:padding="12dp">
+
+                  <ImageView
+                      android:id="@+id/cover"
+                      android:layout_width="64dp"
+                      android:layout_height="64dp"
+                      android:layout_marginBottom="8dp"
+                      android:contentDescription="@null"
+                      android:scaleType="fitCenter" />
+                  <TextView
+                      android:id="@+id/title"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:ellipsize="end"
+                      android:fontFamily="sans-serif-medium"
+                      android:maxLines="1"
+                      android:textColor="#FFFFFFFF"
+                      android:shadowColor="#66000000"
+                      android:shadowDx="0"
+                      android:shadowDy="1"
+                      android:shadowRadius="4"
+                      android:textSize="15sp"
+                      android:textStyle="bold" />
+                  <TextView
+                      android:id="@+id/artist"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="2dp"
+                      android:ellipsize="end"
+                      android:maxLines="1"
+                      android:textColor="#CCFFFFFF"
+                      android:shadowColor="#66000000"
+                      android:shadowDx="0"
+                      android:shadowDy="1"
+                      android:shadowRadius="4"
+                      android:textSize="12sp" />
+
+                  <FrameLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="0dp"
+                      android:layout_weight="1" />
+
+                  <ProgressBar
+                      android:id="@+id/progress"
+                      style="?android:attr/progressBarStyleHorizontal"
+                      android:layout_width="match_parent"
+                      android:layout_height="3dp"
+                      android:layout_marginTop="8dp"
+                      android:layout_marginBottom="10dp"
+                      android:max="1000"
+                      android:maxHeight="3dp"
+                      android:minHeight="3dp"
+                      android:progress="0"
+                      android:progressDrawable="@drawable/progress_bar" />
+                  <LinearLayout
+                      android:id="@+id/controls"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:gravity="center"
+                      android:orientation="horizontal">
+                      <ImageView
+                      android:id="@+id/prev"
+                      android:layout_width="32dp"
+                      android:layout_height="32dp"
+                      android:layout_marginStart="3dp"
+                      android:layout_marginEnd="3dp"
+                      android:contentDescription="@null"
+                      android:src="@drawable/ic_prev_btn" />
+                      <ImageView
+                      android:id="@+id/play"
+                      android:layout_width="44dp"
+                      android:layout_height="44dp"
+                      android:layout_marginStart="3dp"
+                      android:layout_marginEnd="3dp"
+                      android:contentDescription="@null"
+                      android:background="@drawable/btn_circle"
+                      android:src="@drawable/ic_pause_btn" />
+                      <ImageView
+                      android:id="@+id/next"
+                      android:layout_width="32dp"
+                      android:layout_height="32dp"
+                      android:layout_marginStart="3dp"
+                      android:layout_marginEnd="3dp"
+                      android:contentDescription="@null"
+                      android:src="@drawable/ic_next_btn" />
+                  </LinearLayout>
+              </LinearLayout>
+          </FrameLayout>
+          __END_OF_FILE__
+          cat > "$P/app/src/main/res/layout/widget_idle.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@android:id/background"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/glass_bg"
+              android:clipToOutline="true">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:gravity="center"
+                  android:orientation="vertical"
+                  android:padding="8dp">
+
+                  <ImageView
+                      android:id="@+id/idle_icon"
+                      android:layout_width="30dp"
+                      android:layout_height="30dp"
+                      android:contentDescription="@null"
+                      android:src="@drawable/ic_music_note" />
+
+                  <TextView
+                      android:id="@+id/idle_text"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp"
+                      android:alpha="0.85"
+                      android:text="Nothing playing"
+                      android:textColor="#FFFFFFFF"
+                      android:textSize="13sp" />
+              </LinearLayout>
+          </FrameLayout>
+          __END_OF_FILE__
+          cat > "$P/app/src/main/res/layout/widget_strip.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@android:id/background"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/art_fallback"
+              android:clipToOutline="true">
+
+              <ImageView
+                  android:id="@+id/art"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:contentDescription="@null"
+                  android:scaleType="centerCrop" />
+
+              <FrameLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:background="@drawable/scrim" />
+
+              <LinearLayout
+                  android:id="@+id/content"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:gravity="center_vertical"
+                  android:orientation="horizontal"
+                  android:paddingStart="12dp"
+                  android:paddingTop="6dp"
+                  android:paddingEnd="12dp"
+                  android:paddingBottom="10dp">
+
+                  <LinearLayout
+                      android:id="@+id/texts"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:orientation="vertical">
+                  <TextView
+                      android:id="@+id/title"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:ellipsize="end"
+                      android:fontFamily="sans-serif-medium"
+                      android:maxLines="1"
+                      android:textColor="#FFFFFFFF"
+                      android:shadowColor="#66000000"
+                      android:shadowDx="0"
+                      android:shadowDy="1"
+                      android:shadowRadius="4"
+                      android:textSize="15sp"
+                      android:textStyle="bold" />
+                  <TextView
+                      android:id="@+id/artist"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="2dp"
+                      android:ellipsize="end"
+                      android:maxLines="1"
+                      android:textColor="#CCFFFFFF"
+                      android:shadowColor="#66000000"
+                      android:shadowDx="0"
+                      android:shadowDy="1"
+                      android:shadowRadius="4"
+                      android:textSize="12sp" />
+                  </LinearLayout>
+                  <ImageView
+                      android:id="@+id/prev"
+                      android:layout_width="32dp"
+                      android:layout_height="32dp"
+                      android:layout_marginStart="3dp"
+                      android:layout_marginEnd="3dp"
+                      android:contentDescription="@null"
+                      android:src="@drawable/ic_prev_btn" />
+                  <ImageView
+                      android:id="@+id/play"
+                      android:layout_width="40dp"
+                      android:layout_height="40dp"
+                      android:layout_marginStart="3dp"
+                      android:layout_marginEnd="3dp"
+                      android:contentDescription="@null"
+                      android:background="@drawable/btn_circle"
+                      android:src="@drawable/ic_pause_btn" />
+                  <ImageView
+                      android:id="@+id/next"
+                      android:layout_width="32dp"
+                      android:layout_height="32dp"
+                      android:layout_marginStart="3dp"
+                      android:layout_marginEnd="3dp"
+                      android:contentDescription="@null"
+                      android:src="@drawable/ic_next_btn" />
+              </LinearLayout>
+
+              <ProgressBar
+                  android:id="@+id/progress"
+                  style="?android:attr/progressBarStyleHorizontal"
+                  android:layout_width="match_parent"
+                  android:layout_height="3dp"
+                  android:layout_gravity="bottom"
+                  android:layout_marginStart="12dp"
+                  android:layout_marginEnd="12dp"
+                  android:layout_marginBottom="6dp"
+                  android:max="1000"
+                  android:maxHeight="3dp"
+                  android:minHeight="3dp"
+                  android:progress="0"
+                  android:progressDrawable="@drawable/progress_bar" />
+          </FrameLayout>
+          __END_OF_FILE__
+          cat > "$P/app/src/main/res/layout/widget_tall.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@android:id/background"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/art_fallback"
+              android:clipToOutline="true">
+
+              <ImageView
+                  android:id="@+id/art"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:contentDescription="@null"
+                  android:scaleType="centerCrop" />
+
+              <FrameLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:background="@drawable/scrim" />
+
+              <LinearLayout
+                  android:id="@+id/content"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:orientation="vertical"
+                  android:padding="14dp">
+                  <TextView
+                      android:id="@+id/title"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:ellipsize="end"
+                      android:fontFamily="sans-serif-medium"
+                      android:maxLines="1"
+                      android:textColor="#FFFFFFFF"
+                      android:shadowColor="#66000000"
+                      android:shadowDx="0"
+                      android:shadowDy="1"
+                      android:shadowRadius="4"
+                      android:textSize="15sp"
+                      android:textStyle="bold"
+                      android:gravity="center_horizontal" />
+                  <TextView
+                      android:id="@+id/artist"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="2dp"
+                      android:ellipsize="end"
+                      android:maxLines="1"
+                      android:textColor="#CCFFFFFF"
+                      android:shadowColor="#66000000"
+                      android:shadowDx="0"
+                      android:shadowDy="1"
+                      android:shadowRadius="4"
+                      android:textSize="12sp"
+                      android:gravity="center_horizontal" />
+
+                  <FrameLayout
+                      android:id="@+id/lyric_area"
+                      android:layout_width="match_parent"
+                      android:layout_height="0dp"
+                      android:layout_weight="1">
+                      <ViewFlipper
+                          android:id="@+id/lyric_flipper"
+                          android:layout_width="match_parent"
+                          android:layout_height="80dp"
+                          android:layout_gravity="center_vertical"
+                          android:inAnimation="@anim/lyric_in"
+                          android:outAnimation="@anim/lyric_out">
+                          <ImageView
+                              android:id="@+id/lyric_a"
+                              android:layout_width="match_parent"
+                              android:layout_height="match_parent"
+                              android:contentDescription="@null"
+                              android:scaleType="fitCenter" />
+                          <ImageView
+                              android:id="@+id/lyric_b"
+                              android:layout_width="match_parent"
+                              android:layout_height="match_parent"
+                              android:contentDescription="@null"
+                              android:scaleType="fitCenter" />
+                      </ViewFlipper>
+                      <TextView
+                          android:id="@+id/lyric_status"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_gravity="center_vertical"
+                          android:gravity="center"
+                          android:textColor="#99FFFFFF"
+                          android:shadowColor="#66000000"
+                          android:shadowDx="0"
+                          android:shadowDy="1"
+                          android:shadowRadius="4"
+                          android:textSize="13sp" />
+                  </FrameLayout>
+
+                  <ProgressBar
+                      android:id="@+id/progress"
+                      style="?android:attr/progressBarStyleHorizontal"
+                      android:layout_width="match_parent"
+                      android:layout_height="3dp"
+                      android:layout_marginTop="8dp"
+                      android:layout_marginBottom="10dp"
+                      android:max="1000"
+                      android:maxHeight="3dp"
+                      android:minHeight="3dp"
+                      android:progress="0"
+                      android:progressDrawable="@drawable/progress_bar" />
+                  <LinearLayout
+                      android:id="@+id/controls"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:gravity="center"
+                      android:orientation="horizontal">
+                      <ImageView
+                      android:id="@+id/prev"
+                      android:layout_width="32dp"
+                      android:layout_height="32dp"
+                      android:layout_marginStart="3dp"
+                      android:layout_marginEnd="3dp"
+                      android:contentDescription="@null"
+                      android:src="@drawable/ic_prev_btn" />
+                      <ImageView
+                      android:id="@+id/play"
+                      android:layout_width="44dp"
+                      android:layout_height="44dp"
+                      android:layout_marginStart="3dp"
+                      android:layout_marginEnd="3dp"
+                      android:contentDescription="@null"
+                      android:background="@drawable/btn_circle"
+                      android:src="@drawable/ic_pause_btn" />
+                      <ImageView
+                      android:id="@+id/next"
+                      android:layout_width="32dp"
+                      android:layout_height="32dp"
+                      android:layout_marginStart="3dp"
+                      android:layout_marginEnd="3dp"
+                      android:contentDescription="@null"
+                      android:src="@drawable/ic_next_btn" />
+                  </LinearLayout>
+              </LinearLayout>
+          </FrameLayout>
+          __END_OF_FILE__
+          cat > "$P/app/src/main/res/layout/widget_tiny.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@android:id/background"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/art_fallback"
+              android:clipToOutline="true">
+
+              <ImageView
+                  android:id="@+id/art"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:contentDescription="@null"
+                  android:scaleType="centerCrop" />
+
+              <FrameLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:background="@drawable/scrim" />
+
+              <ImageView
+                  android:id="@+id/play"
+                  android:layout_width="40dp"
+                  android:layout_height="40dp"
+                  android:layout_gravity="center"
+                  android:background="@drawable/btn_circle"
+                  android:contentDescription="@null"
+                  android:src="@drawable/ic_pause_btn" />
+          </FrameLayout>
+          __END_OF_FILE__
+          cat > "$P/app/src/main/res/layout/widget_wide.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@android:id/background"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@drawable/art_fallback"
+              android:clipToOutline="true">
+
+              <ImageView
+                  android:id="@+id/art"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:contentDescription="@null"
+                  android:scaleType="centerCrop" />
+
+              <FrameLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:background="@drawable/scrim" />
+
+              <LinearLayout
+                  android:id="@+id/content"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:orientation="horizontal"
+                  android:paddingStart="12dp"
+                  android:paddingTop="12dp"
+                  android:paddingEnd="12dp"
+                  android:paddingBottom="14dp">
+
+                  <LinearLayout
+                      android:id="@+id/left"
+                      android:layout_width="130dp"
+                      android:layout_height="match_parent"
+                      android:orientation="vertical">
+                  <TextView
+                      android:id="@+id/title"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:ellipsize="end"
+                      android:fontFamily="sans-serif-medium"
+                      android:maxLines="1"
+                      android:textColor="#FFFFFFFF"
+                      android:shadowColor="#66000000"
+                      android:shadowDx="0"
+                      android:shadowDy="1"
+                      android:shadowRadius="4"
+                      android:textSize="15sp"
+                      android:textStyle="bold" />
+                  <TextView
+                      android:id="@+id/artist"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="2dp"
+                      android:ellipsize="end"
+                      android:maxLines="1"
+                      android:textColor="#CCFFFFFF"
+                      android:shadowColor="#66000000"
+                      android:shadowDx="0"
+                      android:shadowDy="1"
+                      android:shadowRadius="4"
+                      android:textSize="12sp" />
+
+                      <FrameLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="0dp"
+                          android:layout_weight="1" />
+
+                      <ProgressBar
+                          android:id="@+id/progress"
+                          style="?android:attr/progressBarStyleHorizontal"
+                          android:layout_width="match_parent"
+                          android:layout_height="3dp"
+                          android:layout_marginTop="8dp"
+                          android:layout_marginBottom="10dp"
+                          android:max="1000"
+                          android:maxHeight="3dp"
+                          android:minHeight="3dp"
+                          android:progress="0"
+                          android:progressDrawable="@drawable/progress_bar" />
+                      <LinearLayout
+                      android:id="@+id/controls"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:gravity="center"
+                      android:orientation="horizontal">
+                      <ImageView
+                      android:id="@+id/prev"
+                      android:layout_width="32dp"
+                      android:layout_height="32dp"
+                      android:layout_marginStart="3dp"
+                      android:layout_marginEnd="3dp"
+                      android:contentDescription="@null"
+                      android:src="@drawable/ic_prev_btn" />
+                      <ImageView
+                      android:id="@+id/play"
+                      android:layout_width="44dp"
+                      android:layout_height="44dp"
+                      android:layout_marginStart="3dp"
+                      android:layout_marginEnd="3dp"
+                      android:contentDescription="@null"
+                      android:background="@drawable/btn_circle"
+                      android:src="@drawable/ic_pause_btn" />
+                      <ImageView
+                      android:id="@+id/next"
+                      android:layout_width="32dp"
+                      android:layout_height="32dp"
+                      android:layout_marginStart="3dp"
+                      android:layout_marginEnd="3dp"
+                      android:contentDescription="@null"
+                      android:src="@drawable/ic_next_btn" />
+                  </LinearLayout>
+                  </LinearLayout>
+
+                  <FrameLayout
+                      android:id="@+id/lyric_area"
+                      android:layout_width="0dp"
+                      android:layout_height="match_parent"
+                      android:layout_marginStart="10dp"
+                      android:layout_weight="1">
+                      <ViewFlipper
+                          android:id="@+id/lyric_flipper"
+                          android:layout_width="match_parent"
+                          android:layout_height="80dp"
+                          android:layout_gravity="center_vertical"
+                          android:inAnimation="@anim/lyric_in"
+                          android:outAnimation="@anim/lyric_out">
+                          <ImageView
+                              android:id="@+id/lyric_a"
+                              android:layout_width="match_parent"
+                              android:layout_height="match_parent"
+                              android:contentDescription="@null"
+                              android:scaleType="fitCenter" />
+                          <ImageView
+                              android:id="@+id/lyric_b"
+                              android:layout_width="match_parent"
+                              android:layout_height="match_parent"
+                              android:contentDescription="@null"
+                              android:scaleType="fitCenter" />
+                      </ViewFlipper>
+                      <TextView
+                          android:id="@+id/lyric_status"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_gravity="center_vertical"
+                          android:gravity="center"
+                          android:textColor="#99FFFFFF"
+                          android:shadowColor="#66000000"
+                          android:shadowDx="0"
+                          android:shadowDy="1"
+                          android:shadowRadius="4"
+                          android:textSize="13sp" />
+                  </FrameLayout>
+              </LinearLayout>
+          </FrameLayout>
           __END_OF_FILE__
           cat > "$P/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" <<'__END_OF_FILE__'
           <?xml version="1.0" encoding="utf-8"?>
@@ -1431,7 +2136,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
               android:description="@string/widget_description"
-              android:initialLayout="@layout/glance_default_loading_layout"
+              android:initialLayout="@layout/widget_idle"
               android:minWidth="110dp"
               android:minHeight="110dp"
               android:minResizeWidth="40dp"
@@ -1446,7 +2151,6 @@ jobs:
           plugins {
               id("com.android.application") version "8.7.3" apply false
               id("org.jetbrains.kotlin.android") version "2.0.21" apply false
-              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
           }
           __END_OF_FILE__
           cat > "$P/gradle.properties" <<'__END_OF_FILE__'
@@ -1468,43 +2172,4 @@ jobs:
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
               repositories {
                   google()
-                  mavenCentral()
-              }
-          }
-
-          rootProject.name = "MusicWidget"
-          include(":app")
-          __END_OF_FILE__
-          echo "PROJECT_DIR=$P" >> "$GITHUB_ENV"
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
-
-      - name: Accept all SDK licenses
-        run: yes | sdkmanager --licenses || true
-
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: 8.10.2
-
-      - name: Build debug APK
-        run: |
-          cd "$PROJECT_DIR"
-          gradle assembleDebug --no-daemon --stacktrace
-
-      - name: Collect APK
-        run: |
-          mkdir -p out
-          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" out/
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: MusicWidget-APK
-          path: out/app-debug.apk
+                 
