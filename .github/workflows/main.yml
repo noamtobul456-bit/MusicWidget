@@ -219,6 +219,126 @@ jobs:
               }
           }
           __END_OF_FILE__
+          cat > "$P/app/src/main/java/com/example/musicwidget/LyricsRenderer.kt" <<'__END_OF_FILE__'
+          package com.example.musicwidget
+
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Typeface
+          import android.text.Layout
+          import android.text.StaticLayout
+          import android.text.TextPaint
+          import android.text.TextUtils
+          import kotlin.math.abs
+          import kotlin.math.sqrt
+
+          object LyricsRenderer {
+
+              private const val DIM_ALPHA = 0.55f
+              private const val MAX_PIXELS = 200_000f
+
+              private class Slot(val cy: Float, val alpha: Float, val small: Float)
+
+              fun render(lines: List<LyricLine>, from: Int, t: Float, spec: LyricSpec, density: Float): Bitmap? {
+                  if (from !in lines.indices) return null
+
+                  var d = density
+                  val rawW = spec.widthDp * d
+                  val rawH = spec.heightDp * d
+                  if (rawW < 40f || rawH < 24f) return null
+                  if (rawW * rawH > MAX_PIXELS) d *= sqrt(MAX_PIXELS / (rawW * rawH))
+                  val w = (spec.widthDp * d).toInt()
+                  val h = (spec.heightDp * d).toInt()
+                  if (w < 20 || h < 12) return null
+
+                  val bigPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.WHITE
+                      textSize = spec.bigSp * d
+                      typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                  }
+                  val smallPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.WHITE
+                      textSize = spec.smallSp * d
+                      typeface = Typeface.DEFAULT
+                  }
+                  val align = if (spec.centered) Layout.Alignment.ALIGN_CENTER else Layout.Alignment.ALIGN_NORMAL
+                  val gap = 5f * d
+                  val height = h.toFloat()
+
+                  fun make(text: String, paint: TextPaint, maxLines: Int): StaticLayout =
+                      StaticLayout.Builder.obtain(text, 0, text.length, paint, w)
+                          .setAlignment(align)
+                          .setMaxLines(maxLines)
+                          .setEllipsize(TextUtils.TruncateAt.END)
+                          .setIncludePad(false)
+                          .build()
+
+                  val bigCache = HashMap<Int, StaticLayout>()
+                  val smallCache = HashMap<Int, StaticLayout>()
+                  fun big(k: Int): StaticLayout = bigCache.getOrPut(k) { make(lines[k].text, bigPaint, 2) }
+                  fun small(k: Int): StaticLayout = smallCache.getOrPut(k) { make(lines[k].text, smallPaint, 1) }
+
+                  val oneBig = make("Ag", bigPaint, 1).height.toFloat()
+                  val oneSmall = make("Ag", smallPaint, 1).height.toFloat()
+                  val fits = oneBig * 2f + 2f * (oneSmall + gap) <= height
+                  val slide = height * 0.25f
+
+                  fun slot(c: Int, k: Int): Slot {
+                      val dk = k - c
+                      val yc = height / 2f
+                      if (dk == 0) return Slot(yc, 1f, 0f)
+                      if (!fits) return Slot(yc + (if (dk < 0) -slide else slide), 0f, 1f)
+                      val sign = if (dk < 0) -1f else 1f
+                      val curHeight = if (c in lines.indices) big(c).height.toFloat() else oneBig
+                      val near = yc + sign * (curHeight / 2f + gap + oneSmall / 2f)
+                      return when (abs(dk)) {
+                          1 -> Slot(near, DIM_ALPHA, 1f)
+                          2 -> Slot(near + sign * (oneSmall + gap), 0f, 1f)
+                          else -> Slot(yc + sign * height, 0f, 1f)
+                      }
+                  }
+
+                  val to = if (t > 0f && from + 1 in lines.indices) from + 1 else from
+                  val e = if (to == from) 0f else ease(t)
+
+                  val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                  val canvas = Canvas(bmp)
+                  for (k in (from - 2)..(from + 3)) {
+                      if (k !in lines.indices) continue
+                      val a = slot(from, k)
+                      val b = slot(to, k)
+                      val cy = a.cy + (b.cy - a.cy) * e
+                      val alpha = a.alpha + (b.alpha - a.alpha) * e
+                      val sm = a.small + (b.small - a.small) * e
+                      if (alpha <= 0.01f) continue
+                      drawLine(canvas, big(k), bigPaint, cy, alpha * (1f - sm))
+                      drawLine(canvas, small(k), smallPaint, cy, alpha * sm)
+                  }
+                  return bmp
+              }
+
+              private fun drawLine(canvas: Canvas, layout: StaticLayout, paint: TextPaint, cy: Float, alpha: Float) {
+                  if (alpha <= 0.01f) return
+                  paint.alpha = (alpha.coerceIn(0f, 1f) * 255f).toInt()
+                  canvas.save()
+                  canvas.translate(0f, cy - layout.height / 2f)
+                  layout.draw(canvas)
+                  canvas.restore()
+              }
+
+              private fun ease(x: Float): Float {
+                  val v = x.coerceIn(0f, 1f)
+                  return if (v < 0.5f) {
+                      4f * v * v * v
+                  } else {
+                      val u = -2f * v + 2f
+                      1f - u * u * u / 2f
+                  }
+              }
+          }
+          __END_OF_FILE__
           cat > "$P/app/src/main/java/com/example/musicwidget/LyricsRepository.kt" <<'__END_OF_FILE__'
           package com.example.musicwidget
 
@@ -474,10 +594,16 @@ jobs:
 
               private var currentKey: String? = null
               private var uriTriedKey: String? = null
+              private var durationMs: Long = 0L
               private var lyrics: List<LyricLine>? = null
+
+              private var shownIndex = -1
+              private var animating = false
+
               private var lyricsJob: Job? = null
               private var artJob: Job? = null
               private var tickerJob: Job? = null
+              private var specJob: Job? = null
 
               private val sessionsListener =
                   MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
@@ -486,6 +612,14 @@ jobs:
 
               override fun onListenerConnected() {
                   super.onListenerConnected()
+
+                  specJob?.cancel()
+                  specJob = scope.launch {
+                      PlayerStore.spec.collect {
+                          if (!animating && shownIndex >= 0) pushFrame(shownIndex, 0f)
+                      }
+                  }
+
                   val sm = getSystemService(MediaSessionManager::class.java)
                   sessionManager = sm
                   val me = ComponentName(this, MusicNotificationListener::class.java)
@@ -568,6 +702,8 @@ jobs:
                   if (chosen == null) {
                       currentKey = null
                       lyrics = null
+                      shownIndex = -1
+                      animating = false
                       lyricsJob?.cancel()
                       artJob?.cancel()
                       tickerJob?.cancel()
@@ -585,10 +721,14 @@ jobs:
                   val duration = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
                   val playing = chosen.playbackState?.state == PlaybackState.STATE_PLAYING
                   val key = "${chosen.packageName}|$title|$artist|$duration"
+                  durationMs = duration
 
                   if (key != currentKey) {
                       currentKey = key
                       lyrics = null
+                      shownIndex = -1
+                      animating = false
+                      tickerJob?.cancel()
                       artJob?.cancel()
                       val art = md?.let { directArt(it) }?.let { ArtBlur.blurOrNull(it) }
                       push(
@@ -599,9 +739,8 @@ jobs:
                               isPlaying = playing,
                               art = art,
                               lyricsStatus = LyricsStatus.LOADING,
-                              prevLine = null,
-                              curLine = null,
-                              nextLine = null,
+                              lyricFrame = null,
+                              progress = 0f,
                           ),
                       )
                       if (art == null) {
@@ -609,6 +748,7 @@ jobs:
                           loadArtFromUri(key, md)
                       }
                       loadLyrics(key, title, artist, duration)
+                      restartTicker()
                   } else {
                       val s = PlayerStore.flow.value
                       if (s != null) {
@@ -624,8 +764,8 @@ jobs:
                           }
                           push(next)
                       }
+                      if (!animating) restartTicker()
                   }
-                  restartTicker()
               }
 
               private fun directArt(md: MediaMetadata) =
@@ -657,10 +797,11 @@ jobs:
                       val s = PlayerStore.flow.value ?: return@launch
                       if (found.isNullOrEmpty()) {
                           lyrics = null
-                          push(s.copy(lyricsStatus = LyricsStatus.NONE, prevLine = null, curLine = null, nextLine = null))
+                          push(s.copy(lyricsStatus = LyricsStatus.NONE, lyricFrame = null))
                       } else {
                           lyrics = found
-                          push(s.copy(lyricsStatus = LyricsStatus.FOUND))
+                          shownIndex = -1
+                          push(s.copy(lyricsStatus = LyricsStatus.FOUND, lyricFrame = null))
                           restartTicker()
                       }
                   }
@@ -677,13 +818,12 @@ jobs:
               }
 
               private fun lineIndex(lines: List<LyricLine>, posMs: Long): Int {
-                  val p = posMs + LEAD_MS
                   var lo = 0
                   var hi = lines.size - 1
                   var ans = 0
                   while (lo <= hi) {
                       val mid = (lo + hi) ushr 1
-                      if (lines[mid].timeMs <= p) {
+                      if (lines[mid].timeMs <= posMs) {
                           ans = mid
                           lo = mid + 1
                       } else {
@@ -693,16 +833,41 @@ jobs:
                   return ans
               }
 
-              private fun applyLine(idx: Int) {
+              private fun pushFrame(from: Int, t: Float) {
                   val ls = lyrics ?: return
+                  val spec = PlayerStore.spec.value ?: return
+                  val bmp = LyricsRenderer.render(ls, from, t, spec, resources.displayMetrics.density)
                   val s = PlayerStore.flow.value ?: return
-                  push(
-                      s.copy(
-                          prevLine = ls.getOrNull(idx - 1)?.text,
-                          curLine = ls.getOrNull(idx)?.text,
-                          nextLine = ls.getOrNull(idx + 1)?.text,
-                      ),
-                  )
+                  push(s.copy(lyricFrame = bmp))
+              }
+
+              private fun showSteady(idx: Int) {
+                  shownIndex = idx
+                  pushFrame(idx, 0f)
+              }
+
+              private suspend fun animateTo(target: Int) {
+                  val from = shownIndex
+                  animating = true
+                  try {
+                      val start = SystemClock.uptimeMillis()
+                      while (true) {
+                          val t = ((SystemClock.uptimeMillis() - start).toFloat() / ANIM_MS).coerceIn(0f, 1f)
+                          pushFrame(from, t)
+                          if (t >= 1f) break
+                          delay(32)
+                      }
+                      shownIndex = target
+                  } finally {
+                      animating = false
+                  }
+              }
+
+              private fun updateProgress(pos: Long) {
+                  val s = PlayerStore.flow.value ?: return
+                  val p = if (durationMs > 0) (pos.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+                  val q = (p * 200f).toInt() / 200f
+                  if (q != s.progress) push(s.copy(progress = q))
               }
 
               private fun restartTicker() {
@@ -710,24 +875,31 @@ jobs:
                   tickerJob = scope.launch {
                       while (isActive) {
                           val c = PlayerStore.controller ?: return@launch
-                          val ls = lyrics
-                          if (ls.isNullOrEmpty()) return@launch
-
-                          val pos = positionMs(c)
-                          val idx = lineIndex(ls, pos)
-                          applyLine(idx)
-
                           val st = c.playbackState
-                          if (st == null || st.state != PlaybackState.STATE_PLAYING) return@launch
+                          val playing = st != null && st.state == PlaybackState.STATE_PLAYING
+                          val pos = positionMs(c)
+                          updateProgress(pos)
 
-                          val speed = if (st.playbackSpeed > 0f) st.playbackSpeed else 1f
-                          val nextStart = ls.getOrNull(idx + 1)?.timeMs
-                          val wait = if (nextStart == null) {
-                              3000L
-                          } else {
-                              ((nextStart - LEAD_MS - pos) / speed).toLong()
+                          var wait = 1500L
+                          val ls = lyrics
+                          if (!ls.isNullOrEmpty()) {
+                              val target = lineIndex(ls, pos + START_LEAD_MS)
+                              if (target != shownIndex) {
+                                  if (playing && shownIndex >= 0 && target == shownIndex + 1) {
+                                      animateTo(target)
+                                  } else {
+                                      showSteady(target)
+                                  }
+                                  continue // read the position again
+                              }
+                              val nextStart = ls.getOrNull(target + 1)?.timeMs
+                              if (nextStart != null && playing) {
+                                  val speed = if (st != null && st.playbackSpeed > 0f) st.playbackSpeed else 1f
+                                  wait = minOf(wait, ((nextStart - START_LEAD_MS - pos) / speed).toLong())
+                              }
                           }
-                          delay(wait.coerceIn(150L, 4000L))
+                          if (!playing) return@launch
+                          delay(wait.coerceAtLeast(40L))
                       }
                   }
               }
@@ -739,7 +911,8 @@ jobs:
               }
 
               private companion object {
-                  const val LEAD_MS = 400L
+                  const val START_LEAD_MS = 300L
+                  const val ANIM_MS = 450L
               }
           }
           __END_OF_FILE__
@@ -795,6 +968,8 @@ jobs:
               textAlign = align,
           )
 
+          private fun wideLeftWidth(size: DpSize): Dp = maxOf(size.width * 0.42f, 112.dp)
+
           @Composable
           private fun WidgetContent(context: Context, state: PlayerState?) {
               val size = LocalSize.current
@@ -808,6 +983,22 @@ jobs:
               val big = size.width >= 240.dp && size.height >= 100.dp
               val tall = big && size.height >= 180.dp
               val short = !big && size.height < 80.dp
+
+              val smallLyricHeight = size.height - 134.dp
+              val smallHasLyrics = !big && !short && smallLyricHeight >= 30.dp
+
+              PlayerStore.spec.value = when {
+                  tall -> LyricSpec((size.width - 30.dp).value, (size.height - 124.dp).value, 20f, 13f, true)
+                  big -> LyricSpec(
+                      (size.width - 24.dp - wideLeftWidth(size) - 12.dp).value,
+                      (size.height - 26.dp).value,
+                      15f,
+                      11f,
+                      false,
+                  )
+                  smallHasLyrics -> LyricSpec((size.width - 26.dp).value, (smallLyricHeight - 4.dp).value, 12f, 10f, false)
+                  else -> null
+              }
 
               val openPlayer = context.packageManager.getLaunchIntentForPackage(state.packageName)
                   ?: Intent(context, MainActivity::class.java)
@@ -832,7 +1023,7 @@ jobs:
                       tall -> TallLayout(state)
                       big -> WideLayout(state, size)
                       short -> ShortLayout(state)
-                      else -> SmallLayout(state)
+                      else -> SmallLayout(state, size, smallHasLyrics)
                   }
               }
           }
@@ -861,15 +1052,27 @@ jobs:
           }
 
           @Composable
-          private fun SmallLayout(state: PlayerState) {
+          private fun SmallLayout(state: PlayerState, size: DpSize, hasLyrics: Boolean) {
+              val avail = size.width - 24.dp
+              val middle = maxOf(minOf(avail * 0.38f, 52.dp, size.height - 76.dp), 28.dp)
+              val side = minOf(middle * 0.75f, (avail - middle - 8.dp) / 2f)
+
               Column(modifier = GlanceModifier.fillMaxSize().padding(12.dp)) {
-                  Text(text = state.title, style = textStyle(14, true, Bright), maxLines = 2)
+                  Text(text = state.title, style = textStyle(16, true, Bright), maxLines = 1)
                   Text(text = state.artist, style = textStyle(12, false, Dim), maxLines = 1)
-                  Spacer(modifier = GlanceModifier.defaultWeight())
-                  Row(modifier = GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                  if (hasLyrics) {
+                      Box(
+                          modifier = GlanceModifier.fillMaxWidth().defaultWeight().padding(vertical = 2.dp),
+                          contentAlignment = Alignment.CenterStart,
+                      ) {
+                          LyricsView(state, centered = false)
+                      }
+                  } else {
                       Spacer(modifier = GlanceModifier.defaultWeight())
-                      PlayPauseButton(state.isPlaying, 40.dp)
                   }
+                  ProgressBar(state.progress, avail)
+                  Spacer(modifier = GlanceModifier.height(8.dp))
+                  Controls(state.isPlaying, middle, side, GlanceModifier.fillMaxWidth(), centered = true)
               }
           }
 
@@ -889,23 +1092,22 @@ jobs:
 
           @Composable
           private fun WideLayout(state: PlayerState, size: DpSize) {
-              val leftWidth = maxOf(size.width * 0.42f, 112.dp)
               Row(
                   modifier = GlanceModifier.fillMaxSize().padding(12.dp),
                   verticalAlignment = Alignment.CenterVertically,
               ) {
-                  Column(modifier = GlanceModifier.width(leftWidth).fillMaxHeight()) {
+                  Column(modifier = GlanceModifier.width(wideLeftWidth(size)).fillMaxHeight()) {
                       Text(text = state.title, style = textStyle(14, true, Bright), maxLines = 2)
                       Text(text = state.artist, style = textStyle(12, false, Dim), maxLines = 1)
                       Spacer(modifier = GlanceModifier.defaultWeight())
-                      Controls(state.isPlaying, compact = true, modifier = GlanceModifier)
+                      Controls(state.isPlaying, 36.dp, 30.dp, GlanceModifier, centered = false)
                   }
                   Spacer(modifier = GlanceModifier.width(10.dp))
                   Column(
                       modifier = GlanceModifier.defaultWeight().fillMaxHeight(),
                       verticalAlignment = Alignment.CenterVertically,
                   ) {
-                      LyricsBlock(state, bigText = false, centered = false)
+                      LyricsView(state, centered = false)
                   }
               }
           }
@@ -920,48 +1122,65 @@ jobs:
                       verticalAlignment = Alignment.CenterVertically,
                       horizontalAlignment = Alignment.CenterHorizontally,
                   ) {
-                      LyricsBlock(state, bigText = true, centered = true)
+                      LyricsView(state, centered = true)
                   }
-                  Controls(state.isPlaying, compact = false, modifier = GlanceModifier.fillMaxWidth(), centered = true)
+                  Controls(state.isPlaying, 48.dp, 40.dp, GlanceModifier.fillMaxWidth(), centered = true)
               }
           }
 
           @Composable
-          private fun LyricsBlock(state: PlayerState, bigText: Boolean, centered: Boolean) {
+          private fun LyricsView(state: PlayerState, centered: Boolean) {
               val align = if (centered) TextAlign.Center else TextAlign.Start
-              val fill = GlanceModifier.fillMaxWidth()
               when (state.lyricsStatus) {
                   LyricsStatus.LOADING ->
-                      Text(text = "Loading lyrics…", modifier = fill, style = textStyle(12, false, Dim, align))
+                      Text(
+                          text = "Loading lyrics…",
+                          modifier = GlanceModifier.fillMaxWidth(),
+                          style = textStyle(12, false, Dim, align),
+                      )
 
                   LyricsStatus.NONE ->
-                      Text(text = "No lyrics found", modifier = fill, style = textStyle(12, false, Dim, align))
+                      Text(
+                          text = "No lyrics found",
+                          modifier = GlanceModifier.fillMaxWidth(),
+                          style = textStyle(12, false, Dim, align),
+                      )
 
                   LyricsStatus.FOUND -> {
-                      val smallSize = if (bigText) 13 else 11
-                      val currentSize = if (bigText) 20 else 15
-                      val prev = state.prevLine
-                      val next = state.nextLine
-                      if (prev != null) {
-                          Text(text = prev, modifier = fill, style = textStyle(smallSize, false, Dim, align), maxLines = 1)
-                      }
-                      Text(
-                          text = state.curLine.orEmpty(),
-                          modifier = fill.padding(vertical = 3.dp),
-                          style = textStyle(currentSize, true, Bright, align),
-                          maxLines = 2,
-                      )
-                      if (next != null) {
-                          Text(text = next, modifier = fill, style = textStyle(smallSize, false, Dim, align), maxLines = 1)
+                      val frame = state.lyricFrame
+                      if (frame != null) {
+                          Image(
+                              provider = ImageProvider(frame),
+                              contentDescription = null,
+                              modifier = GlanceModifier.fillMaxSize(),
+                              contentScale = ContentScale.Fit,
+                          )
                       }
                   }
               }
           }
 
           @Composable
-          private fun Controls(isPlaying: Boolean, compact: Boolean, modifier: GlanceModifier, centered: Boolean = false) {
-              val side = if (compact) 30.dp else 40.dp
-              val middle = if (compact) 36.dp else 48.dp
+          private fun ProgressBar(progress: Float, trackWidth: Dp) {
+              val filled = maxOf(trackWidth * progress.coerceIn(0f, 1f), 3.dp)
+              Box(
+                  modifier = GlanceModifier
+                      .fillMaxWidth()
+                      .height(4.dp)
+                      .cornerRadius(2.dp)
+                      .background(ColorProvider(Color.White.copy(alpha = 0.28f))),
+              ) {
+                  Box(
+                      modifier = GlanceModifier
+                          .width(filled)
+                          .fillMaxHeight()
+                          .background(ColorProvider(Color.White)),
+                  ) {}
+              }
+          }
+
+          @Composable
+          private fun Controls(isPlaying: Boolean, middle: Dp, side: Dp, modifier: GlanceModifier, centered: Boolean) {
               Row(
                   modifier = modifier,
                   verticalAlignment = Alignment.CenterVertically,
@@ -1028,13 +1247,21 @@ jobs:
               val isPlaying: Boolean,
               val art: Bitmap?,
               val lyricsStatus: LyricsStatus,
-              val prevLine: String?,
-              val curLine: String?,
-              val nextLine: String?,
+              val lyricFrame: Bitmap?,
+              val progress: Float,
+          )
+
+          data class LyricSpec(
+              val widthDp: Float,
+              val heightDp: Float,
+              val bigSp: Float,
+              val smallSp: Float,
+              val centered: Boolean,
           )
 
           object PlayerStore {
               val flow = MutableStateFlow<PlayerState?>(null)
+              val spec = MutableStateFlow<LyricSpec?>(null)
 
               @Volatile
               var controller: MediaController? = null
