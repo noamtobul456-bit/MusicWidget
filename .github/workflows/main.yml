@@ -17,2159 +17,256 @@ jobs:
           set -e
           P="$RUNNER_TEMP/MusicWidget"
           rm -rf "$P"
-          mkdir -p "$P/app" "$P/app/src/main" "$P/app/src/main/java/com/example/musicwidget" "$P/app/src/main/res/anim" "$P/app/src/main/res/drawable" "$P/app/src/main/res/layout" "$P/app/src/main/res/mipmap-anydpi-v26" "$P/app/src/main/res/values" "$P/app/src/main/res/xml"
-          cat > "$P/app/build.gradle.kts" <<'__END_OF_FILE__'
-          plugins {
-              id("com.android.application")
-              id("org.jetbrains.kotlin.android")
-          }
-
-          android {
-              namespace = "com.example.musicwidget"
-              compileSdk = 35
-
-              defaultConfig {
-                  applicationId = "com.example.musicwidget"
-                  minSdk = 31
-                  targetSdk = 35
-                  versionCode = 1
-                  versionName = "1.0"
-              }
-
-              buildTypes {
-                  release {
-                      isMinifyEnabled = false
-                  }
-              }
-
-              compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }
-
-              kotlinOptions {
-                  jvmTarget = "17"
-              }
-          }
-
-          dependencies {
-              implementation("androidx.core:core-ktx:1.13.1")
-              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
-          }
-          __END_OF_FILE__
-          cat > "$P/app/src/main/AndroidManifest.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
-              <uses-permission android:name="android.permission.INTERNET" />
-
-              <queries>
-                  <intent>
-                      <action android:name="android.intent.action.MAIN" />
-                      <category android:name="android.intent.category.LAUNCHER" />
-                  </intent>
-              </queries>
-
-              <application
-                  android:allowBackup="true"
-                  android:icon="@mipmap/ic_launcher"
-                  android:label="@string/app_name"
-                  android:theme="@style/Theme.MusicWidget">
-
-                  <activity
-                      android:name=".MainActivity"
-                      android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-
-                  <service
-                      android:name=".MusicNotificationListener"
-                      android:exported="true"
-                      android:label="@string/app_name"
-                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
-                      <intent-filter>
-                          <action android:name="android.service.notification.NotificationListenerService" />
-                      </intent-filter>
-                  </service>
-
-                  <receiver
-                      android:name=".TransportReceiver"
-                      android:exported="false" />
-
-                  <receiver
-                      android:name=".MusicWidgetProvider"
-                      android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                      </intent-filter>
-                      <meta-data
-                          android:name="android.appwidget.provider"
-                          android:resource="@xml/music_widget_info" />
-                  </receiver>
-              </application>
-          </manifest>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/java/com/example/musicwidget/ArtTools.kt" <<'__END_OF_FILE__'
-          package com.example.musicwidget
-
-          import android.content.Context
-          import android.graphics.Bitmap
-          import android.graphics.BitmapFactory
-          import android.graphics.Canvas
-          import android.graphics.RectF
-          import android.graphics.Shader
-          import android.graphics.BitmapShader
-          import android.graphics.Paint
-          import android.graphics.Rect
-          import android.net.Uri
-          import java.net.HttpURLConnection
-          import java.net.URL
-
-          object ArtBlur {
-              private const val SMALL = 48
-              private const val OUT = 256
-
-              fun blurOrNull(src: Bitmap): Bitmap? = try {
-                  blur(src)
-              } catch (e: Exception) {
-                  null
-              }
-
-              private fun blur(src: Bitmap): Bitmap {
-                  val soft = if (src.config == Bitmap.Config.HARDWARE) {
-                      src.copy(Bitmap.Config.ARGB_8888, false)
-                  } else {
-                      src
-                  }
-                  val side = minOf(soft.width, soft.height)
-                  val square = Bitmap.createBitmap(soft, (soft.width - side) / 2, (soft.height - side) / 2, side, side)
-                  val small = Bitmap.createScaledBitmap(square, SMALL, SMALL, true)
-
-                  val px = IntArray(SMALL * SMALL)
-                  small.getPixels(px, 0, SMALL, 0, 0, SMALL, SMALL)
-                  repeat(3) { boxBlur(px, SMALL, SMALL, 3) }
-                  val blurredSmall = Bitmap.createBitmap(px, SMALL, SMALL, Bitmap.Config.ARGB_8888)
-
-                  val out = Bitmap.createBitmap(OUT, OUT, Bitmap.Config.ARGB_8888)
-                  val canvas = Canvas(out)
-                  canvas.drawBitmap(blurredSmall, null, Rect(0, 0, OUT, OUT), Paint(Paint.FILTER_BITMAP_FLAG))
-                  canvas.drawColor(0x66000000) // darken so white text is always readable
-                  return out
-              }
-
-              private fun boxBlur(px: IntArray, w: Int, h: Int, radius: Int) {
-                  val tmp = IntArray(px.size)
-                  for (y in 0 until h) {
-                      for (x in 0 until w) {
-                          var a = 0; var r = 0; var g = 0; var b = 0; var n = 0
-                          for (k in -radius..radius) {
-                              val c = px[y * w + (x + k).coerceIn(0, w - 1)]
-                              a += c ushr 24; r += (c shr 16) and 0xFF; g += (c shr 8) and 0xFF; b += c and 0xFF; n++
-                          }
-                          tmp[y * w + x] = ((a / n) shl 24) or ((r / n) shl 16) or ((g / n) shl 8) or (b / n)
-                      }
-                  }
-                  for (y in 0 until h) {
-                      for (x in 0 until w) {
-                          var a = 0; var r = 0; var g = 0; var b = 0; var n = 0
-                          for (k in -radius..radius) {
-                              val c = tmp[(y + k).coerceIn(0, h - 1) * w + x]
-                              a += c ushr 24; r += (c shr 16) and 0xFF; g += (c shr 8) and 0xFF; b += c and 0xFF; n++
-                          }
-                          px[y * w + x] = ((a / n) shl 24) or ((r / n) shl 16) or ((g / n) shl 8) or (b / n)
-                      }
-                  }
-              }
-          }
-
-          object ArtCover {
-              private const val SIZE = 220
-
-              fun makeOrNull(src: Bitmap): Bitmap? = try {
-                  make(src)
-              } catch (e: Exception) {
-                  null
-              }
-
-              private fun make(src: Bitmap): Bitmap {
-                  val soft = if (src.config == Bitmap.Config.HARDWARE) {
-                      src.copy(Bitmap.Config.ARGB_8888, false)
-                  } else {
-                      src
-                  }
-                  val side = minOf(soft.width, soft.height)
-                  val square = Bitmap.createBitmap(soft, (soft.width - side) / 2, (soft.height - side) / 2, side, side)
-                  val scaled = Bitmap.createScaledBitmap(square, SIZE, SIZE, true)
-                  val out = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
-                  val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-                  paint.shader = BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-                  val r = SIZE * 0.14f
-                  Canvas(out).drawRoundRect(RectF(0f, 0f, SIZE.toFloat(), SIZE.toFloat()), r, r, paint)
-                  return out
-              }
-          }
-
-          object ArtLoader {
-              fun load(context: Context, uriString: String): Bitmap? = try {
-                  val uri = Uri.parse(uriString)
-                  val bytes: ByteArray? = when (uri.scheme) {
-                      "http", "https" -> {
-                          val conn = URL(uriString).openConnection() as HttpURLConnection
-                          try {
-                              conn.connectTimeout = 8000
-                              conn.readTimeout = 8000
-                              conn.inputStream.use { it.readBytes() }
-                          } finally {
-                              conn.disconnect()
-                          }
-                      }
-                      "content", "file", "android.resource" ->
-                          context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                      else -> null
-                  }
-                  bytes?.let { decodeSampled(it, 512) }
-              } catch (e: Exception) {
-                  null
-              }
-
-              private fun decodeSampled(bytes: ByteArray, target: Int): Bitmap? {
-                  val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                  BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                  var sample = 1
-                  while (bounds.outWidth / (sample * 2) >= target && bounds.outHeight / (sample * 2) >= target) {
-                      sample *= 2
-                  }
-                  val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                  return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-              }
-          }
-          __END_OF_FILE__
-          cat > "$P/app/src/main/java/com/example/musicwidget/LyricsRenderer.kt" <<'__END_OF_FILE__'
-          package com.example.musicwidget
-
-          import android.graphics.Bitmap
-          import android.graphics.Canvas
-          import android.graphics.Color
-          import android.graphics.Paint
-          import android.graphics.Typeface
-          import android.text.Layout
-          import android.text.StaticLayout
-          import android.text.TextPaint
-          import android.text.TextUtils
-          import kotlin.math.ceil
-          import kotlin.math.sqrt
-
-          object LyricsRenderer {
-
-              private const val DIM_ALPHA = 0.55f
-              private const val GAP_DP = 5f
-              private const val MAX_PIXELS = 180_000f
-
-              private fun lineHeight(sp: Float, bold: Boolean): Float {
-                  val p = TextPaint(Paint.ANTI_ALIAS_FLAG)
-                  p.textSize = sp
-                  p.typeface = if (bold) Typeface.create(Typeface.DEFAULT, Typeface.BOLD) else Typeface.DEFAULT
-                  return ceil(p.descent() - p.ascent())
-              }
-
-              fun blockHeightDp(bigSp: Float, smallSp: Float): Float =
-                  2f * lineHeight(bigSp, true) + 2f * (lineHeight(smallSp, false) + GAP_DP)
-
-              fun renderBlock(lines: List<LyricLine>, idx: Int, spec: LyricSpec, density: Float): Bitmap? {
-                  if (idx !in lines.indices) return null
-
-                  var d = density
-                  val rawW = spec.widthDp * d
-                  val rawH = spec.heightDp * d
-                  if (rawW < 40f || rawH < 24f) return null
-                  if (rawW * rawH > MAX_PIXELS) d *= sqrt(MAX_PIXELS / (rawW * rawH))
-                  val w = (spec.widthDp * d).toInt()
-                  val h = (spec.heightDp * d).toInt()
-                  if (w < 20 || h < 12) return null
-
-                  val bigPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
-                  bigPaint.color = Color.WHITE
-                  bigPaint.textSize = spec.bigSp * d
-                  bigPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-
-                  val smallPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
-                  smallPaint.color = Color.WHITE
-                  smallPaint.textSize = spec.smallSp * d
-                  smallPaint.typeface = Typeface.DEFAULT
-
-                  val align = if (spec.centered) Layout.Alignment.ALIGN_CENTER else Layout.Alignment.ALIGN_NORMAL
-                  val gap = GAP_DP * d
-                  val bigLine = ceil(bigPaint.descent() - bigPaint.ascent())
-                  val smallLine = ceil(smallPaint.descent() - smallPaint.ascent())
-                  val total = 2f * bigLine + 2f * smallLine + 2f * gap
-                  val top = (h - total) / 2f
-
-                  val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                  val canvas = Canvas(bmp)
-
-                  fun draw(text: String, paint: TextPaint, maxLines: Int, centerY: Float, alpha: Float) {
-                      val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, w)
-                          .setAlignment(align)
-                          .setIncludePad(false)
-                          .setMaxLines(maxLines)
-                          .setEllipsize(TextUtils.TruncateAt.END)
-                          .build()
-                      paint.alpha = (255f * alpha).toInt()
-                      canvas.save()
-                      canvas.translate(0f, centerY - layout.height / 2f)
-                      layout.draw(canvas)
-                      canvas.restore()
-                  }
-
-                  lines.getOrNull(idx - 1)?.let {
-                      draw(it.text, smallPaint, 1, top + smallLine / 2f, DIM_ALPHA)
-                  }
-                  draw(lines[idx].text, bigPaint, 2, top + smallLine + gap + bigLine, 1f)
-                  lines.getOrNull(idx + 1)?.let {
-                      draw(it.text, smallPaint, 1, top + smallLine + gap + 2f * bigLine + gap + smallLine / 2f, DIM_ALPHA)
-                  }
-                  return bmp
-              }
-          }
-          __END_OF_FILE__
-          cat > "$P/app/src/main/java/com/example/musicwidget/LyricsRepository.kt" <<'__END_OF_FILE__'
-          package com.example.musicwidget
-
-          import org.json.JSONArray
-          import java.net.HttpURLConnection
-          import java.net.URL
-          import java.net.URLEncoder
-          import kotlin.math.abs
-
-          data class LyricLine(val timeMs: Long, val text: String)
-
-          object LyricsRepository {
-
-              private val cache = object : LinkedHashMap<String, List<LyricLine>>(32, 0.75f, true) {
-                  override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<LyricLine>>?): Boolean =
-                      size > 30
-              }
-
-              fun fetch(title: String, artist: String, durationMs: Long): List<LyricLine>? {
-                  if (title.isBlank()) return null
-                  val key = "$artist|$title|${durationMs / 1000}"
-                  synchronized(cache) { cache[key]?.let { return it } }
-
-                  val result = try {
-                      search(cleanTitle(title), artist, durationMs)
-                  } catch (e: Exception) {
-                      null
-                  }
-                  if (!result.isNullOrEmpty()) synchronized(cache) { cache[key] = result }
-                  return result
-              }
-
-              private fun search(title: String, artist: String, durationMs: Long): List<LyricLine>? {
-                  val queries = ArrayList<String>()
-                  if (artist.isNotBlank()) {
-                      queries.add("track_name=${enc(title)}&artist_name=${enc(artist)}")
-                      queries.add("q=${enc("$artist $title")}")
-                  } else {
-                      queries.add("q=${enc(title)}")
-                  }
-
-                  for (q in queries) {
-                      val body = httpGet("https://lrclib.net/api/search?$q") ?: continue
-                      val arr = JSONArray(body)
-                      var bestLrc: String? = null
-                      var bestDiff = Long.MAX_VALUE
-                      for (i in 0 until arr.length()) {
-                          val o = arr.getJSONObject(i)
-                          if (o.isNull("syncedLyrics")) continue
-                          val lrc = o.getString("syncedLyrics")
-                          if (lrc.isBlank()) continue
-                          val durSec = o.optDouble("duration", 0.0)
-                          val diff = if (durationMs > 0 && durSec > 0) {
-                              abs(durSec * 1000 - durationMs).toLong()
-                          } else {
-                              0L
-                          }
-                          if (diff < bestDiff) {
-                              bestDiff = diff
-                              bestLrc = lrc
-                          }
-                      }
-                      if (bestLrc != null && (durationMs <= 0 || bestDiff <= 8000)) {
-                          val lines = parseLrc(bestLrc)
-                          if (lines.isNotEmpty()) return lines
-                      }
-                  }
-                  return null
-              }
-
-              private val timeTag = Regex("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?\\]")
-
-              fun parseLrc(lrc: String): List<LyricLine> {
-                  val out = ArrayList<LyricLine>()
-                  for (raw in lrc.lines()) {
-                      val matches = timeTag.findAll(raw).toList()
-                      if (matches.isEmpty()) continue
-                      val text = raw.substring(matches.last().range.last + 1).trim()
-                      for (m in matches) {
-                          val min = m.groupValues[1].toLong()
-                          val sec = m.groupValues[2].toLong()
-                          val frac = m.groupValues[3]
-                          val ms = when (frac.length) {
-                              0 -> 0L
-                              1 -> frac.toLong() * 100
-                              2 -> frac.toLong() * 10
-                              else -> frac.take(3).toLong()
-                          }
-                          out.add(LyricLine(min * 60_000 + sec * 1000 + ms, text.ifEmpty { "♪" }))
-                      }
-                  }
-                  return out.sortedBy { it.timeMs }
-              }
-
-              private val noise = Regex(
-                  "\\s*[(\\[](official|lyrics?|video|audio|visuali[sz]er|hd|4k|remaster)[^)\\]]*[)\\]]",
-                  RegexOption.IGNORE_CASE,
-              )
-
-              private fun cleanTitle(title: String): String = title.replace(noise, "").trim()
-
-              private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
-
-              private fun httpGet(url: String): String? {
-                  val conn = URL(url).openConnection() as HttpURLConnection
-                  try {
-                      conn.connectTimeout = 8000
-                      conn.readTimeout = 8000
-                      conn.setRequestProperty("User-Agent", "MusicWidget/1.0 (personal Android widget)")
-                      if (conn.responseCode != 200) return null
-                      return conn.inputStream.bufferedReader().use { it.readText() }
-                  } finally {
-                      conn.disconnect()
-                  }
-              }
-          }
-          __END_OF_FILE__
-          cat > "$P/app/src/main/java/com/example/musicwidget/MainActivity.kt" <<'__END_OF_FILE__'
-          package com.example.musicwidget
-
-          import android.app.Activity
-          import android.content.Intent
-          import android.net.Uri
-          import android.os.Bundle
-          import android.provider.Settings
-          import android.view.WindowInsets
-          import android.widget.Button
-          import android.widget.LinearLayout
-          import android.widget.ScrollView
-          import android.widget.TextView
-
-          class MainActivity : Activity() {
-
-              private lateinit var content: LinearLayout
-
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                  val scroll = ScrollView(this).apply {
-                      addView(content)
-                      setOnApplyWindowInsetsListener { v, insets ->
-                          val bars = insets.getInsets(WindowInsets.Type.systemBars())
-                          v.setPadding(dp(24), bars.top + dp(24), dp(24), bars.bottom + dp(24))
-                          insets
-                      }
-                  }
-                  setContentView(scroll)
-              }
-
-              override fun onResume() {
-                  super.onResume()
-                  render()
-              }
-
-              private fun render() {
-                  content.removeAllViews()
-                  val enabled = isListenerEnabled()
-
-                  content.addView(text("Music Widget", 28f, bold = true))
-                  content.addView(
-                      text(
-                          if (enabled) {
-                              "✅ Notification access is ON. The widget can see what is playing."
-                          } else {
-                              "❌ Notification access is OFF. The widget needs it to see what is playing."
-                          },
-                          16f,
-                          top = 16,
-                      ),
-                  )
-                  content.addView(
-                      button("Open notification access settings") {
-                          startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                      },
-                  )
-                  content.addView(
-                      text(
-                          "Can't switch it on, or the toggle is greyed out? Android blocks this for apps " +
-                              "installed outside the Play Store. Open App info, tap the ⋮ menu (top right), " +
-                              "choose \"Allow restricted settings\", then try again.",
-                          14f,
-                          top = 24,
-                      ),
-                  )
-                  content.addView(
-                      button("Open app info") {
-                          startActivity(
-                              Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
-                          )
-                      },
-                  )
-                  content.addView(
-                      text(
-                          "Then: long-press your home screen → Widgets → Music Widget → drag it out. " +
-                              "Start some music and it shows up. Resize it: small shows play/pause, " +
-                              "4x2 and bigger adds previous/next and lyrics.",
-                          14f,
-                          top = 24,
-                      ),
-                  )
-              }
-
-              private fun isListenerEnabled(): Boolean {
-                  val flat = Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
-                  return flat?.contains(packageName) == true
-              }
-
-              private fun text(s: String, size: Float, bold: Boolean = false, top: Int = 8): TextView =
-                  TextView(this).apply {
-                      text = s
-                      textSize = size
-                      if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
-                      setPadding(0, dp(top), 0, 0)
-                  }
-
-              private fun button(label: String, onClick: () -> Unit): Button =
-                  Button(this).apply {
-                      text = label
-                      isAllCaps = false
-                      setOnClickListener { onClick() }
-                  }
-
-              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
-          }
-          __END_OF_FILE__
-          cat > "$P/app/src/main/java/com/example/musicwidget/MusicNotificationListener.kt" <<'__END_OF_FILE__'
-          package com.example.musicwidget
-
-          import android.content.ComponentName
-          import android.media.MediaMetadata
-          import android.media.session.MediaController
-          import android.media.session.MediaSessionManager
-          import android.media.session.PlaybackState
-          import android.os.SystemClock
-          import android.service.notification.NotificationListenerService
-          import kotlinx.coroutines.CoroutineScope
-          import kotlinx.coroutines.Dispatchers
-          import kotlinx.coroutines.Job
-          import kotlinx.coroutines.SupervisorJob
-          import kotlinx.coroutines.cancel
-          import kotlinx.coroutines.delay
-          import kotlinx.coroutines.isActive
-          import kotlinx.coroutines.launch
-          import kotlinx.coroutines.withContext
-
-          class MusicNotificationListener : NotificationListenerService() {
-
-              private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-
-              private var sessionManager: MediaSessionManager? = null
-              private val registrations = ArrayList<Pair<MediaController, MediaController.Callback>>()
-
-              private var currentKey: String? = null
-              private var uriTriedKey: String? = null
-              private var durationMs: Long = 0L
-
-              private var lyricsJob: Job? = null
-              private var artJob: Job? = null
-              private var tickerJob: Job? = null
-
-              private val sessionsListener =
-                  MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-                      onSessionsChanged(controllers)
-                  }
-
-              override fun onListenerConnected() {
-                  super.onListenerConnected()
-
-                  val sm = getSystemService(MediaSessionManager::class.java)
-                  sessionManager = sm
-                  val me = ComponentName(this, MusicNotificationListener::class.java)
-                  try {
-                      sm.addOnActiveSessionsChangedListener(sessionsListener, me)
-                      onSessionsChanged(sm.getActiveSessions(me))
-                  } catch (e: SecurityException) {
-                  }
-              }
-
-              override fun onListenerDisconnected() {
-                  super.onListenerDisconnected()
-                  sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener)
-                  unregisterAll()
-                  PlayerStore.controller = null
-                  push(null)
-              }
-
-              override fun onDestroy() {
-                  unregisterAll()
-                  scope.cancel()
-                  super.onDestroy()
-              }
-
-              private fun unregisterAll() {
-                  for ((controller, cb) in registrations) {
-                      try {
-                          controller.unregisterCallback(cb)
-                      } catch (e: Exception) {
-                      }
-                  }
-                  registrations.clear()
-              }
-
-              private fun onSessionsChanged(controllers: List<MediaController>?) {
-                  unregisterAll()
-                  for (controller in controllers.orEmpty()) {
-                      val cb = object : MediaController.Callback() {
-                          override fun onPlaybackStateChanged(state: PlaybackState?) = evaluate()
-                          override fun onMetadataChanged(metadata: MediaMetadata?) = evaluate()
-                          override fun onSessionDestroyed() = evaluate()
-                      }
-                      controller.registerCallback(cb)
-                      registrations.add(controller to cb)
-                  }
-                  evaluate()
-              }
-
-              private fun pickController(): MediaController? {
-                  val all = registrations.map { it.first }
-                  all.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }?.let { return it }
-
-                  fun isPausedWithTrack(c: MediaController): Boolean {
-                      val st = c.playbackState?.state
-                      val paused = st == PlaybackState.STATE_PAUSED || st == PlaybackState.STATE_BUFFERING
-                      return paused && c.metadata.text(MediaMetadata.METADATA_KEY_TITLE, MediaMetadata.METADATA_KEY_DISPLAY_TITLE).isNotEmpty()
-                  }
-
-                  val previous = PlayerStore.controller
-                  if (previous != null) {
-                      all.firstOrNull { it.sessionToken == previous.sessionToken && isPausedWithTrack(it) }
-                          ?.let { return it }
-                  }
-                  return all.firstOrNull { isPausedWithTrack(it) }
-              }
-
-              private fun MediaMetadata?.text(vararg keys: String): String {
-                  if (this == null) return ""
-                  for (k in keys) {
-                      val v = getString(k)
-                      if (!v.isNullOrBlank()) return v
-                  }
-                  return ""
-              }
-
-              private fun evaluate() {
-                  val chosen = pickController()
-                  PlayerStore.controller = chosen
-
-                  if (chosen == null) {
-                      currentKey = null
-                      PlayerStore.lyrics = null
-                      PlayerStore.shownIndex = -1
-                      lyricsJob?.cancel()
-                      artJob?.cancel()
-                      tickerJob?.cancel()
-                      push(null)
-                      return
-                  }
-
-                  val md = chosen.metadata
-                  val title = md.text(MediaMetadata.METADATA_KEY_TITLE, MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
-                  val artist = md.text(
-                      MediaMetadata.METADATA_KEY_ARTIST,
-                      MediaMetadata.METADATA_KEY_ALBUM_ARTIST,
-                      MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE,
-                  )
-                  val duration = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
-                  val playing = chosen.playbackState?.state == PlaybackState.STATE_PLAYING
-                  val key = "${chosen.packageName}|$title|$artist|$duration"
-                  durationMs = duration
-
-                  if (key != currentKey) {
-                      currentKey = key
-                      PlayerStore.lyrics = null
-                      PlayerStore.shownIndex = -1
-                      tickerJob?.cancel()
-                      artJob?.cancel()
-                      val direct = md?.let { directArt(it) }
-                      val art = direct?.let { ArtBlur.blurOrNull(it) }
-                      val cover = direct?.let { ArtCover.makeOrNull(it) }
-                      push(
-                          PlayerState(
-                              title = title.ifBlank { "Unknown track" },
-                              artist = artist,
-                              packageName = chosen.packageName,
-                              isPlaying = playing,
-                              art = art,
-                              cover = cover,
-                              lyricsStatus = LyricsStatus.LOADING,
-                              progress = 0,
-                          ),
-                      )
-                      if (art == null) {
-                          uriTriedKey = key
-                          loadArtFromUri(key, md)
-                      }
-                      loadLyrics(key, title, artist, duration)
-                      restartTicker()
-                  } else {
-                      val s = PlayerStore.state
-                      if (s != null) {
-                          var next = s.copy(isPlaying = playing)
-                          if (s.art == null) {
-                              val direct = md?.let { directArt(it) }
-                              val art = direct?.let { ArtBlur.blurOrNull(it) }
-                              if (art != null) {
-                                  next = next.copy(art = art, cover = direct?.let { ArtCover.makeOrNull(it) })
-                              } else if (uriTriedKey != key) {
-                                  uriTriedKey = key
-                                  loadArtFromUri(key, md)
-                              }
-                          }
-                          push(next)
-                      }
-                      restartTicker()
-                  }
-              }
-
-              private fun directArt(md: MediaMetadata) =
-                  md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                      ?: md.getBitmap(MediaMetadata.METADATA_KEY_ART)
-                      ?: md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
-
-              private fun loadArtFromUri(key: String, md: MediaMetadata?) {
-                  val uri = md.text(
-                      MediaMetadata.METADATA_KEY_ALBUM_ART_URI,
-                      MediaMetadata.METADATA_KEY_ART_URI,
-                      MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI,
-                  )
-                  if (uri.isEmpty()) return
-                  artJob?.cancel()
-                  artJob = scope.launch {
-                      val bmp = withContext(Dispatchers.IO) { ArtLoader.load(applicationContext, uri) }
-                      if (bmp == null || key != currentKey) return@launch
-                      val blurred = ArtBlur.blurOrNull(bmp) ?: return@launch
-                      PlayerStore.state?.let { push(it.copy(art = blurred, cover = ArtCover.makeOrNull(bmp))) }
-                  }
-              }
-
-              private fun loadLyrics(key: String, title: String, artist: String, durationMs: Long) {
-                  lyricsJob?.cancel()
-                  lyricsJob = scope.launch {
-                      val found = withContext(Dispatchers.IO) { LyricsRepository.fetch(title, artist, durationMs) }
-                      if (key != currentKey) return@launch
-                      val s = PlayerStore.state ?: return@launch
-                      if (found.isNullOrEmpty()) {
-                          PlayerStore.lyrics = null
-                          push(s.copy(lyricsStatus = LyricsStatus.NONE))
-                      } else {
-                          PlayerStore.lyrics = found
-                          PlayerStore.shownIndex = -1
-                          push(s.copy(lyricsStatus = LyricsStatus.FOUND))
-                          restartTicker()
-                      }
-                  }
-              }
-
-              private fun positionMs(c: MediaController): Long {
-                  val st = c.playbackState ?: return 0L
-                  var pos = if (st.position < 0) 0L else st.position
-                  if (st.state == PlaybackState.STATE_PLAYING && st.lastPositionUpdateTime > 0) {
-                      val elapsed = SystemClock.elapsedRealtime() - st.lastPositionUpdateTime
-                      pos += (elapsed * st.playbackSpeed).toLong()
-                  }
-                  return pos
-              }
-
-              private fun lineIndex(lines: List<LyricLine>, posMs: Long): Int {
-                  var lo = 0
-                  var hi = lines.size - 1
-                  var ans = 0
-                  while (lo <= hi) {
-                      val mid = (lo + hi) ushr 1
-                      if (lines[mid].timeMs <= posMs) {
-                          ans = mid
-                          lo = mid + 1
-                      } else {
-                          hi = mid - 1
-                      }
-                  }
-                  return ans
-              }
-
-              private fun updateProgress(pos: Long) {
-                  val s = PlayerStore.state ?: return
-                  val p = if (durationMs > 0) (pos.toFloat() * 1000f / durationMs).toInt().coerceIn(0, 1000) else 0
-                  val q = p / 2 * 2
-                  if (q != s.progress) push(s.copy(progress = q))
-              }
-
-              private fun restartTicker() {
-                  tickerJob?.cancel()
-                  tickerJob = scope.launch {
-                      while (isActive) {
-                          val c = PlayerStore.controller ?: return@launch
-                          val st = c.playbackState
-                          val playing = st != null && st.state == PlaybackState.STATE_PLAYING
-                          val pos = positionMs(c)
-                          updateProgress(pos)
-
-                          var wait = 500L
-                          val ls = PlayerStore.lyrics
-                          if (!ls.isNullOrEmpty()) {
-                              val target = lineIndex(ls, pos + START_LEAD_MS)
-                              if (target != PlayerStore.shownIndex) {
-                                  PlayerStore.shownIndex = target
-                                  WidgetRenderer.showLyric(applicationContext)
-                              }
-                              val nextStart = ls.getOrNull(target + 1)?.timeMs
-                              if (nextStart != null && playing) {
-                                  val speed = if (st != null && st.playbackSpeed > 0f) st.playbackSpeed else 1f
-                                  wait = minOf(wait, ((nextStart - START_LEAD_MS - pos) / speed).toLong())
-                              }
-                          }
-                          if (!playing) return@launch
-                          delay(wait.coerceAtLeast(40L))
-                      }
-                  }
-              }
-
-              private fun push(state: PlayerState?) {
-                  val old = PlayerStore.state
-                  if (old == state) return
-                  PlayerStore.state = state
-                  if (old != null && state != null && old.copy(progress = state.progress) == state) {
-                      WidgetRenderer.updateProgress(applicationContext, state.progress)
-                  } else {
-                      WidgetRenderer.updateAll(applicationContext)
-                  }
-              }
-
-              private companion object {
-                  const val START_LEAD_MS = 350L
-              }
-          }
-          __END_OF_FILE__
-          cat > "$P/app/src/main/java/com/example/musicwidget/MusicWidgetProvider.kt" <<'__END_OF_FILE__'
-          package com.example.musicwidget
-
-          import android.appwidget.AppWidgetManager
-          import android.appwidget.AppWidgetProvider
-          import android.content.Context
-          import android.os.Bundle
-
-          class MusicWidgetProvider : AppWidgetProvider() {
-
-              override fun onUpdate(context: Context?, appWidgetManager: AppWidgetManager?, appWidgetIds: IntArray?) {
-                  if (context == null || appWidgetManager == null || appWidgetIds == null) return
-                  for (id in appWidgetIds) WidgetRenderer.updateOne(context, appWidgetManager, id)
-              }
-
-              override fun onAppWidgetOptionsChanged(
-                  context: Context?,
-                  appWidgetManager: AppWidgetManager?,
-                  appWidgetId: Int,
-                  newOptions: Bundle?,
-              ) {
-                  if (context == null || appWidgetManager == null) return
-                  WidgetRenderer.updateOne(context, appWidgetManager, appWidgetId)
-              }
-
-              override fun onDeleted(context: Context?, appWidgetIds: IntArray?) {
-                  if (appWidgetIds != null) WidgetRenderer.forget(appWidgetIds)
-              }
-          }
-          __END_OF_FILE__
-          cat > "$P/app/src/main/java/com/example/musicwidget/PlayerState.kt" <<'__END_OF_FILE__'
-          package com.example.musicwidget
-
-          import android.graphics.Bitmap
-          import android.media.session.MediaController
-
-          enum class LyricsStatus { LOADING, FOUND, NONE }
-
-          data class PlayerState(
-              val title: String,
-              val artist: String,
-              val packageName: String,
-              val isPlaying: Boolean,
-              val art: Bitmap?,
-              val cover: Bitmap?,
-              val lyricsStatus: LyricsStatus,
-              val progress: Int,
-          )
-
-          data class LyricSpec(
-              val widthDp: Float,
-              val heightDp: Float,
-              val bigSp: Float,
-              val smallSp: Float,
-              val centered: Boolean,
-          )
-
-          object PlayerStore {
-              @Volatile
-              var state: PlayerState? = null
-
-              @Volatile
-              var controller: MediaController? = null
-
-              @Volatile
-              var lyrics: List<LyricLine>? = null
-
-              @Volatile
-              var shownIndex: Int = -1
-          }
-          __END_OF_FILE__
-          cat > "$P/app/src/main/java/com/example/musicwidget/TransportReceiver.kt" <<'__END_OF_FILE__'
-          package com.example.musicwidget
-
-          import android.content.BroadcastReceiver
-          import android.content.Context
-          import android.content.Intent
-          import android.media.session.PlaybackState
-
-          class TransportReceiver : BroadcastReceiver() {
-              override fun onReceive(context: Context, intent: Intent) {
-                  val controller = PlayerStore.controller ?: return
-                  val controls = controller.transportControls
-                  when (intent.action) {
-                      WidgetRenderer.ACTION_PLAY_PAUSE -> {
-                          if (controller.playbackState?.state == PlaybackState.STATE_PLAYING) {
-                              controls.pause()
-                          } else {
-                              controls.play()
-                          }
-                      }
-                      WidgetRenderer.ACTION_NEXT -> controls.skipToNext()
-                      WidgetRenderer.ACTION_PREV -> controls.skipToPrevious()
-                  }
-              }
-          }
-          __END_OF_FILE__
-          cat > "$P/app/src/main/java/com/example/musicwidget/WidgetRenderer.kt" <<'__END_OF_FILE__'
-          package com.example.musicwidget
-
-          import android.app.PendingIntent
-          import android.appwidget.AppWidgetManager
-          import android.content.ComponentName
-          import android.content.Context
-          import android.content.Intent
-          import android.content.res.Configuration
-          import android.graphics.Bitmap
-          import android.util.TypedValue
-          import android.view.View
-          import android.widget.RemoteViews
-
-          object WidgetRenderer {
-
-              const val ACTION_PLAY_PAUSE = "com.example.musicwidget.PLAY_PAUSE"
-              const val ACTION_NEXT = "com.example.musicwidget.NEXT"
-              const val ACTION_PREV = "com.example.musicwidget.PREV"
-
-              private enum class Mode { TINY, STRIP, COLUMN, WIDE, TALL }
-
-              private class Info(
-                  val layout: Int,
-                  val spec: LyricSpec?,
-                  val hasProgress: Boolean,
-                  var displayed: Int,
-              )
-
-              private val infos = HashMap<Int, Info>()
-
-              private val DP = TypedValue.COMPLEX_UNIT_DIP
-
-              private fun RemoteViews.size(id: Int, w: Float, h: Float) {
-                  setViewLayoutWidth(id, w, DP)
-                  setViewLayoutHeight(id, h, DP)
-              }
-
-              private fun RemoteViews.show(id: Int, visible: Boolean) {
-                  setViewVisibility(id, if (visible) View.VISIBLE else View.GONE)
-              }
-
-              private fun RemoteViews.padding(id: Int, density: Float, l: Float, t: Float, r: Float, b: Float) {
-                  setViewPadding(id, (l * density).toInt(), (t * density).toInt(), (r * density).toInt(), (b * density).toInt())
-              }
-
-              private fun transport(ctx: Context, action: String): PendingIntent {
-                  val intent = Intent(ctx, TransportReceiver::class.java).setAction(action)
-                  return PendingIntent.getBroadcast(
-                      ctx, action.hashCode(), intent,
-                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                  )
-              }
-
-              private fun openPlayer(ctx: Context, pkg: String?): PendingIntent {
-                  val launch = pkg?.let { ctx.packageManager.getLaunchIntentForPackage(it) }
-                      ?: Intent(ctx, MainActivity::class.java)
-                  launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                  return PendingIntent.getActivity(
-                      ctx, 0, launch,
-                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                  )
-              }
-
-              fun updateAll(ctx: Context) {
-                  val mgr = AppWidgetManager.getInstance(ctx)
-                  val ids = mgr.getAppWidgetIds(ComponentName(ctx, MusicWidgetProvider::class.java))
-                  for (id in ids) updateOne(ctx, mgr, id)
-              }
-
-              fun forget(ids: IntArray) {
-                  for (id in ids) infos.remove(id)
-              }
-
-              fun updateOne(ctx: Context, mgr: AppWidgetManager, id: Int) {
-                  val density = ctx.resources.displayMetrics.density
-                  val opts = mgr.getAppWidgetOptions(id)
-                  val landscape = ctx.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-                  val rawW = opts.getInt(
-                      if (landscape) AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH else AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH,
-                  )
-                  val rawH = opts.getInt(
-                      if (landscape) AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT else AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT,
-                  )
-                  val w = if (rawW > 0) rawW.toFloat() else 160f
-                  val h = if (rawH > 0) rawH.toFloat() else 160f
-
-                  val state = PlayerStore.state
-                  val views: RemoteViews
-                  val info: Info
-                  val previous = infos[id]?.displayed ?: 0
-
-                  if (state == null) {
-                      views = RemoteViews(ctx.packageName, R.layout.widget_idle)
-                      views.show(R.id.idle_text, w >= 100f && h >= 70f)
-                      views.setOnClickPendingIntent(android.R.id.background, openPlayer(ctx, null))
-                      info = Info(R.layout.widget_idle, null, false, previous)
-                  } else {
-                      val built = build(ctx, state, w, h, density, previous)
-                      views = built.first
-                      info = built.second
-                  }
-                  views.setViewOutlinePreferredRadius(android.R.id.background, 24f, DP)
-                  infos[id] = info
-                  try {
-                      mgr.updateAppWidget(id, views)
-                  } catch (e: Exception) {
-                  }
-              }
-
-              fun updateProgress(ctx: Context, permille: Int) {
-                  val mgr = AppWidgetManager.getInstance(ctx)
-                  for ((id, info) in infos) {
-                      if (!info.hasProgress) continue
-                      val rv = RemoteViews(ctx.packageName, info.layout)
-                      rv.setProgressBar(R.id.progress, 1000, permille, false)
-                      try {
-                          mgr.partiallyUpdateAppWidget(id, rv)
-                      } catch (e: Exception) {
-                      }
-                  }
-              }
-
-              fun showLyric(ctx: Context) {
-                  val lines = PlayerStore.lyrics ?: return
-                  val idx = PlayerStore.shownIndex
-                  if (idx < 0) return
-                  val mgr = AppWidgetManager.getInstance(ctx)
-                  val density = ctx.resources.displayMetrics.density
-                  for ((id, info) in infos) {
-                      val spec = info.spec ?: continue
-                      val bmp = LyricsRenderer.renderBlock(lines, idx, spec, density) ?: continue
-                      val hidden = 1 - info.displayed
-                      val rv = RemoteViews(ctx.packageName, info.layout)
-                      rv.setImageViewBitmap(if (hidden == 0) R.id.lyric_a else R.id.lyric_b, bmp)
-                      rv.setDisplayedChild(R.id.lyric_flipper, hidden)
-                      try {
-                          mgr.partiallyUpdateAppWidget(id, rv)
-                          info.displayed = hidden
-                      } catch (e: Exception) {
-                      }
-                  }
-              }
-
-              private fun pickLyricSpec(
-                  candidates: List<Pair<Float, Float>>,
-                  areaW: Float,
-                  areaH: Float,
-                  centered: Boolean,
-              ): LyricSpec? {
-                  if (areaW < 60f) return null
-                  for ((big, small) in candidates) {
-                      val block = LyricsRenderer.blockHeightDp(big, small)
-                      if (block <= areaH) return LyricSpec(areaW, block, big, small, centered)
-                  }
-                  return null
-              }
-
-              private val WIDE_SIZES = listOf(19f to 12f, 15f to 11f, 13f to 10f)
-              private val TALL_SIZES = listOf(22f to 13f, 19f to 12f, 16f to 11f, 13f to 10f)
-
-              private fun build(
-                  ctx: Context,
-                  st: PlayerState,
-                  w: Float,
-                  h: Float,
-                  density: Float,
-                  displayed: Int,
-              ): Pair<RemoteViews, Info> {
-                  val screenDp = ctx.resources.displayMetrics.widthPixels / density
-                  val wideMin = minOf(screenDp * 0.7f, 300f)
-
-                  var mode = when {
-                      h < 130f && w < 120f -> Mode.TINY
-                      h < 130f -> Mode.STRIP
-                      w < 120f -> Mode.COLUMN
-                      w >= wideMin && h >= 240f -> Mode.TALL
-                      w >= wideMin -> Mode.WIDE
-                      else -> Mode.COLUMN
-                  }
-
-                  var spec: LyricSpec? = null
-                  var leftW = 0f
-                  if (mode == Mode.WIDE) {
-                      leftW = maxOf(w * 0.42f, 120f)
-                      spec = pickLyricSpec(WIDE_SIZES, w - 24f - leftW - 10f, h - 26f, false)
-                  } else if (mode == Mode.TALL) {
-                      spec = pickLyricSpec(TALL_SIZES, w - 28f, h - 142f, true)
-                  }
-                  if ((mode == Mode.WIDE || mode == Mode.TALL) && spec == null) mode = Mode.COLUMN
-
-                  val layout = when (mode) {
-                      Mode.TINY -> R.layout.widget_tiny
-                      Mode.STRIP -> R.layout.widget_strip
-                      Mode.COLUMN -> R.layout.widget_column
-                      Mode.WIDE -> R.layout.widget_wide
-                      Mode.TALL -> R.layout.widget_tall
-                  }
-                  val views = RemoteViews(ctx.packageName, layout)
-
-                  if (st.art != null) {
-                      views.show(R.id.art, true)
-                      views.setImageViewBitmap(R.id.art, st.art)
-                  } else {
-                      views.show(R.id.art, false)
-                  }
-                  views.setOnClickPendingIntent(android.R.id.background, openPlayer(ctx, st.packageName))
-
-                  when (mode) {
-                      Mode.TINY -> tiny(ctx, views, st, w, h)
-                      Mode.STRIP -> strip(ctx, views, st, w, h, density)
-                      Mode.COLUMN -> column(ctx, views, st, w, h, density)
-                      Mode.WIDE -> wide(ctx, views, st, w, h, density, leftW, spec!!)
-                      Mode.TALL -> tall(ctx, views, st, h, density, spec!!)
-                  }
-
-                  val hasProgress = mode != Mode.TINY && !(mode == Mode.STRIP && h < 50f)
-                  if (hasProgress) views.setProgressBar(R.id.progress, 1000, st.progress, false)
-
-                  if (spec != null) {
-                      views.size(R.id.lyric_flipper, spec.widthDp, spec.heightDp)
-                      val found = st.lyricsStatus == LyricsStatus.FOUND
-                      views.show(R.id.lyric_flipper, found)
-                      views.show(R.id.lyric_status, !found)
-                      if (!found) {
-                          views.setTextViewText(
-                              R.id.lyric_status,
-                              if (st.lyricsStatus == LyricsStatus.LOADING) "Looking for lyrics…" else "No synced lyrics found",
-                          )
-                      } else {
-                          val lines = PlayerStore.lyrics
-                          val idx = PlayerStore.shownIndex
-                          if (lines != null && idx >= 0) {
-                              val bmp: Bitmap? = LyricsRenderer.renderBlock(lines, idx, spec, density)
-                              if (bmp != null) {
-                                  views.setImageViewBitmap(if (displayed == 0) R.id.lyric_a else R.id.lyric_b, bmp)
-                              }
-                          }
-                          views.setDisplayedChild(R.id.lyric_flipper, displayed)
-                      }
-                  }
-                  return views to Info(layout, if (spec != null && st.lyricsStatus == LyricsStatus.FOUND) spec else null, hasProgress, displayed)
-              }
-
-              private fun controls(
-                  ctx: Context,
-                  views: RemoteViews,
-                  st: PlayerState,
-                  mid: Float,
-                  side: Float,
-              ) {
-                  views.size(R.id.play, mid, mid)
-                  views.setImageViewResource(R.id.play, if (st.isPlaying) R.drawable.ic_pause_btn else R.drawable.ic_play_btn)
-                  views.setOnClickPendingIntent(R.id.play, transport(ctx, ACTION_PLAY_PAUSE))
-                  val sides = side >= 20f
-                  views.show(R.id.prev, sides)
-                  views.show(R.id.next, sides)
-                  if (sides) {
-                      views.size(R.id.prev, side, side)
-                      views.size(R.id.next, side, side)
-                      views.setOnClickPendingIntent(R.id.prev, transport(ctx, ACTION_PREV))
-                      views.setOnClickPendingIntent(R.id.next, transport(ctx, ACTION_NEXT))
-                  }
-              }
-
-              private fun texts(views: RemoteViews, st: PlayerState, titleSp: Float, artistSp: Float, titleLines: Int, showArtist: Boolean) {
-                  views.setTextViewText(R.id.title, st.title)
-                  views.setTextViewTextSize(R.id.title, TypedValue.COMPLEX_UNIT_SP, titleSp)
-                  views.setInt(R.id.title, "setMaxLines", titleLines)
-                  val artist = showArtist && st.artist.isNotBlank()
-                  views.show(R.id.artist, artist)
-                  if (artist) {
-                      views.setTextViewText(R.id.artist, st.artist)
-                      views.setTextViewTextSize(R.id.artist, TypedValue.COMPLEX_UNIT_SP, artistSp)
-                  }
-              }
-
-              private fun tiny(ctx: Context, views: RemoteViews, st: PlayerState, w: Float, h: Float) {
-                  val size = (minOf(w, h) * 0.7f).coerceIn(28f, 44f)
-                  controls(ctx, views, st, size, 0f)
-              }
-
-              private fun strip(ctx: Context, views: RemoteViews, st: PlayerState, w: Float, h: Float, density: Float) {
-                  val play = (h * 0.5f).coerceIn(30f, 42f)
-                  val side = if (w >= 230f) play * 0.78f else 0f
-                  controls(ctx, views, st, play, side)
-                  texts(views, st, 14f, 11f, 1, h >= 58f)
-                  views.padding(R.id.content, density, 12f, 6f, 12f, if (h >= 50f) 10f else 6f)
-                  views.show(R.id.progress, h >= 50f)
-              }
-
-              private fun column(ctx: Context, views: RemoteViews, st: PlayerState, w: Float, h: Float, density: Float) {
-                  val narrow = w < 120f
-                  val pad = if (narrow) 8f else 12f
-                  val availW = w - 2f * pad
-                  val availH = h - 2f * pad
-                  views.padding(R.id.content, density, pad, pad, pad, pad)
-
-                  val titleSp = when {
-                      availW < 80f -> 12f
-                      availW >= 140f && availH >= 150f -> 16f
-                      else -> 15f
-                  }
-                  val artistSp = if (availW < 80f) 10f else 12f
-                  val titleLines = when {
-                      narrow && availH >= 200f -> 3
-                      narrow && availH >= 120f -> 2
-                      !narrow && availH >= 150f -> 2
-                      else -> 1
-                  }
-                  val hasArtist = st.artist.isNotBlank()
-                  val textH = titleLines * titleSp * 1.25f + (if (hasArtist) artistSp * 1.25f + 2f else 0f)
-
-                  val showSides = availW >= 86f
-                  var mid = if (showSides) minOf(availW * 0.38f, 52f) else minOf(availW * 0.6f, 44f)
-                  mid = mid.coerceAtMost(availH - textH - 21f).coerceAtLeast(if (showSides) 26f else 28f)
-                  val side = if (showSides) minOf(mid * 0.75f, (availW - mid - 14f) / 2f) else 0f
-
-                  val coverRoom = availH - textH - mid - 21f - 8f
-                  val cover = minOf(availW, coverRoom, 140f)
-                  val showCover = st.cover != null && cover >= 56f
-                  views.show(R.id.cover, showCover)
-                  if (showCover) {
-                      views.size(R.id.cover, cover, cover)
-                      views.setImageViewBitmap(R.id.cover, st.cover)
-                  }
-
-                  texts(views, st, titleSp, artistSp, titleLines, true)
-                  controls(ctx, views, st, mid, side)
-              }
-
-              private fun wide(ctx: Context, views: RemoteViews, st: PlayerState, w: Float, h: Float, density: Float, leftW: Float, spec: LyricSpec) {
-                  views.size(R.id.left, leftW, h - 26f)
-                  val titleLines = if (h >= 150f) 2 else 1
-                  texts(views, st, 15f, 12f, titleLines, true)
-                  val mid = 36f
-                  val side = minOf(30f, (leftW - mid - 18f) / 2f)
-                  controls(ctx, views, st, mid, side)
-              }
-
-              private fun tall(ctx: Context, views: RemoteViews, st: PlayerState, h: Float, density: Float, spec: LyricSpec) {
-                  texts(views, st, 17f, 13f, 1, true)
-                  controls(ctx, views, st, 48f, 36f)
-              }
-          }
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/anim/lyric_in.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <set xmlns:android="http://schemas.android.com/apk/res/android"
-              android:interpolator="@android:interpolator/fast_out_slow_in">
-              <translate
-                  android:fromYDelta="41%"
-                  android:toYDelta="0%"
-                  android:duration="460" />
-              <alpha
-                  android:fromAlpha="0.0"
-                  android:toAlpha="1.0"
-                  android:duration="460" />
-          </set>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/anim/lyric_out.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <set xmlns:android="http://schemas.android.com/apk/res/android"
-              android:interpolator="@android:interpolator/fast_out_slow_in">
-              <translate
-                  android:fromYDelta="0%"
-                  android:toYDelta="-41%"
-                  android:duration="460" />
-              <alpha
-                  android:fromAlpha="1.0"
-                  android:toAlpha="0.0"
-                  android:duration="360" />
-          </set>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/art_fallback.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <shape xmlns:android="http://schemas.android.com/apk/res/android"
-              android:shape="rectangle">
-              <solid android:color="#FF24242B" />
-              <corners android:radius="24dp" />
-          </shape>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/btn_circle.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <shape xmlns:android="http://schemas.android.com/apk/res/android"
-              android:shape="oval">
-              <solid android:color="#40FFFFFF" />
-              <stroke
-                  android:width="1dp"
-                  android:color="#55FFFFFF" />
-          </shape>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/glass_bg.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-              <item>
-                  <shape android:shape="rectangle">
-                      <solid android:color="#47000000" />
-                      <corners android:radius="24dp" />
-                  </shape>
-              </item>
-              <item>
-                  <shape android:shape="rectangle">
-                      <solid android:color="#1FFFFFFF" />
-                      <stroke
-                          android:width="1dp"
-                          android:color="#66FFFFFF" />
-                      <corners android:radius="24dp" />
-                  </shape>
-              </item>
-          </layer-list>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/ic_launcher_fg.xml" <<'__END_OF_FILE__'
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="108dp"
-              android:height="108dp"
-              android:viewportWidth="24"
-              android:viewportHeight="24">
-              <group
-                  android:pivotX="12"
-                  android:pivotY="12"
-                  android:scaleX="0.55"
-                  android:scaleY="0.55">
-                  <path
-                      android:fillColor="#FFFFFFFF"
-                      android:pathData="M12,3v10.55c-0.59,-0.34 -1.27,-0.55 -2,-0.55 -2.21,0 -4,1.79 -4,4s1.79,4 4,4 4,-1.79 4,-4V7h4V3h-6z" />
-              </group>
-          </vector>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/ic_music_note.xml" <<'__END_OF_FILE__'
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp"
-              android:height="24dp"
-              android:viewportWidth="24"
-              android:viewportHeight="24">
-              <path
-                  android:fillColor="#FFFFFFFF"
-                  android:pathData="M12,3v10.55c-0.59,-0.34 -1.27,-0.55 -2,-0.55 -2.21,0 -4,1.79 -4,4s1.79,4 4,4 4,-1.79 4,-4V7h4V3h-6z" />
-          </vector>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/ic_next.xml" <<'__END_OF_FILE__'
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp"
-              android:height="24dp"
-              android:viewportWidth="24"
-              android:viewportHeight="24">
-              <path
-                  android:fillColor="#FFFFFFFF"
-                  android:pathData="M6,18l8.5,-6L6,6v12zM16,6v12h2V6h-2z" />
-          </vector>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/ic_next_btn.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <inset xmlns:android="http://schemas.android.com/apk/res/android"
-              android:drawable="@drawable/ic_next"
-              android:insetLeft="10%"
-              android:insetTop="10%"
-              android:insetRight="10%"
-              android:insetBottom="10%" />
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/ic_pause.xml" <<'__END_OF_FILE__'
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp"
-              android:height="24dp"
-              android:viewportWidth="24"
-              android:viewportHeight="24">
-              <path
-                  android:fillColor="#FFFFFFFF"
-                  android:pathData="M6,19h4V5H6v14zM14,5v14h4V5h-4z" />
-          </vector>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/ic_pause_btn.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <inset xmlns:android="http://schemas.android.com/apk/res/android"
-              android:drawable="@drawable/ic_pause"
-              android:insetLeft="28%"
-              android:insetTop="28%"
-              android:insetRight="28%"
-              android:insetBottom="28%" />
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/ic_play.xml" <<'__END_OF_FILE__'
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp"
-              android:height="24dp"
-              android:viewportWidth="24"
-              android:viewportHeight="24">
-              <path
-                  android:fillColor="#FFFFFFFF"
-                  android:pathData="M8,5v14l11,-7z" />
-          </vector>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/ic_play_btn.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <inset xmlns:android="http://schemas.android.com/apk/res/android"
-              android:drawable="@drawable/ic_play"
-              android:insetLeft="28%"
-              android:insetTop="28%"
-              android:insetRight="28%"
-              android:insetBottom="28%" />
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/ic_prev.xml" <<'__END_OF_FILE__'
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp"
-              android:height="24dp"
-              android:viewportWidth="24"
-              android:viewportHeight="24">
-              <path
-                  android:fillColor="#FFFFFFFF"
-                  android:pathData="M6,6h2v12H6zM9.5,12l8.5,6V6z" />
-          </vector>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/ic_prev_btn.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <inset xmlns:android="http://schemas.android.com/apk/res/android"
-              android:drawable="@drawable/ic_prev"
-              android:insetLeft="10%"
-              android:insetTop="10%"
-              android:insetRight="10%"
-              android:insetBottom="10%" />
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/progress_bar.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-              <item android:id="@android:id/background">
-                  <shape android:shape="rectangle">
-                      <solid android:color="#47FFFFFF" />
-                      <corners android:radius="2dp" />
-                  </shape>
-              </item>
-              <item android:id="@android:id/progress">
-                  <clip>
-                      <shape android:shape="rectangle">
-                          <solid android:color="#FFFFFFFF" />
-                          <corners android:radius="2dp" />
-                      </shape>
-                  </clip>
-              </item>
-          </layer-list>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/drawable/scrim.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <shape xmlns:android="http://schemas.android.com/apk/res/android"
-              android:shape="rectangle">
-              <gradient
-                  android:angle="90"
-                  android:endColor="#00000000"
-                  android:startColor="#73000000" />
-          </shape>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/layout/widget_column.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-              android:id="@android:id/background"
-              android:layout_width="match_parent"
-              android:layout_height="match_parent"
-              android:background="@drawable/art_fallback"
-              android:clipToOutline="true">
-
-              <ImageView
-                  android:id="@+id/art"
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:contentDescription="@null"
-                  android:scaleType="centerCrop" />
-
-              <FrameLayout
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:background="@drawable/scrim" />
-
-              <LinearLayout
-                  android:id="@+id/content"
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:orientation="vertical"
-                  android:padding="12dp">
-
-                  <ImageView
-                      android:id="@+id/cover"
-                      android:layout_width="64dp"
-                      android:layout_height="64dp"
-                      android:layout_marginBottom="8dp"
-                      android:contentDescription="@null"
-                      android:scaleType="fitCenter" />
-                  <TextView
-                      android:id="@+id/title"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:ellipsize="end"
-                      android:fontFamily="sans-serif-medium"
-                      android:maxLines="1"
-                      android:textColor="#FFFFFFFF"
-                      android:shadowColor="#66000000"
-                      android:shadowDx="0"
-                      android:shadowDy="1"
-                      android:shadowRadius="4"
-                      android:textSize="15sp"
-                      android:textStyle="bold" />
-                  <TextView
-                      android:id="@+id/artist"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="2dp"
-                      android:ellipsize="end"
-                      android:maxLines="1"
-                      android:textColor="#CCFFFFFF"
-                      android:shadowColor="#66000000"
-                      android:shadowDx="0"
-                      android:shadowDy="1"
-                      android:shadowRadius="4"
-                      android:textSize="12sp" />
-
-                  <FrameLayout
-                      android:layout_width="match_parent"
-                      android:layout_height="0dp"
-                      android:layout_weight="1" />
-
-                  <ProgressBar
-                      android:id="@+id/progress"
-                      style="?android:attr/progressBarStyleHorizontal"
-                      android:layout_width="match_parent"
-                      android:layout_height="3dp"
-                      android:layout_marginTop="8dp"
-                      android:layout_marginBottom="10dp"
-                      android:max="1000"
-                      android:maxHeight="3dp"
-                      android:minHeight="3dp"
-                      android:progress="0"
-                      android:progressDrawable="@drawable/progress_bar" />
-                  <LinearLayout
-                      android:id="@+id/controls"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:gravity="center"
-                      android:orientation="horizontal">
-                      <ImageView
-                      android:id="@+id/prev"
-                      android:layout_width="32dp"
-                      android:layout_height="32dp"
-                      android:layout_marginStart="3dp"
-                      android:layout_marginEnd="3dp"
-                      android:contentDescription="@null"
-                      android:src="@drawable/ic_prev_btn" />
-                      <ImageView
-                      android:id="@+id/play"
-                      android:layout_width="44dp"
-                      android:layout_height="44dp"
-                      android:layout_marginStart="3dp"
-                      android:layout_marginEnd="3dp"
-                      android:contentDescription="@null"
-                      android:background="@drawable/btn_circle"
-                      android:src="@drawable/ic_pause_btn" />
-                      <ImageView
-                      android:id="@+id/next"
-                      android:layout_width="32dp"
-                      android:layout_height="32dp"
-                      android:layout_marginStart="3dp"
-                      android:layout_marginEnd="3dp"
-                      android:contentDescription="@null"
-                      android:src="@drawable/ic_next_btn" />
-                  </LinearLayout>
-              </LinearLayout>
-          </FrameLayout>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/layout/widget_idle.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-              android:id="@android:id/background"
-              android:layout_width="match_parent"
-              android:layout_height="match_parent"
-              android:background="@drawable/glass_bg"
-              android:clipToOutline="true">
-
-              <LinearLayout
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:gravity="center"
-                  android:orientation="vertical"
-                  android:padding="8dp">
-
-                  <ImageView
-                      android:id="@+id/idle_icon"
-                      android:layout_width="30dp"
-                      android:layout_height="30dp"
-                      android:contentDescription="@null"
-                      android:src="@drawable/ic_music_note" />
-
-                  <TextView
-                      android:id="@+id/idle_text"
-                      android:layout_width="wrap_content"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="6dp"
-                      android:alpha="0.85"
-                      android:text="Nothing playing"
-                      android:textColor="#FFFFFFFF"
-                      android:textSize="13sp" />
-              </LinearLayout>
-          </FrameLayout>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/layout/widget_strip.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-              android:id="@android:id/background"
-              android:layout_width="match_parent"
-              android:layout_height="match_parent"
-              android:background="@drawable/art_fallback"
-              android:clipToOutline="true">
-
-              <ImageView
-                  android:id="@+id/art"
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:contentDescription="@null"
-                  android:scaleType="centerCrop" />
-
-              <FrameLayout
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:background="@drawable/scrim" />
-
-              <LinearLayout
-                  android:id="@+id/content"
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:gravity="center_vertical"
-                  android:orientation="horizontal"
-                  android:paddingStart="12dp"
-                  android:paddingTop="6dp"
-                  android:paddingEnd="12dp"
-                  android:paddingBottom="10dp">
-
-                  <LinearLayout
-                      android:id="@+id/texts"
-                      android:layout_width="0dp"
-                      android:layout_height="wrap_content"
-                      android:layout_weight="1"
-                      android:orientation="vertical">
-                  <TextView
-                      android:id="@+id/title"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:ellipsize="end"
-                      android:fontFamily="sans-serif-medium"
-                      android:maxLines="1"
-                      android:textColor="#FFFFFFFF"
-                      android:shadowColor="#66000000"
-                      android:shadowDx="0"
-                      android:shadowDy="1"
-                      android:shadowRadius="4"
-                      android:textSize="15sp"
-                      android:textStyle="bold" />
-                  <TextView
-                      android:id="@+id/artist"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="2dp"
-                      android:ellipsize="end"
-                      android:maxLines="1"
-                      android:textColor="#CCFFFFFF"
-                      android:shadowColor="#66000000"
-                      android:shadowDx="0"
-                      android:shadowDy="1"
-                      android:shadowRadius="4"
-                      android:textSize="12sp" />
-                  </LinearLayout>
-                  <ImageView
-                      android:id="@+id/prev"
-                      android:layout_width="32dp"
-                      android:layout_height="32dp"
-                      android:layout_marginStart="3dp"
-                      android:layout_marginEnd="3dp"
-                      android:contentDescription="@null"
-                      android:src="@drawable/ic_prev_btn" />
-                  <ImageView
-                      android:id="@+id/play"
-                      android:layout_width="40dp"
-                      android:layout_height="40dp"
-                      android:layout_marginStart="3dp"
-                      android:layout_marginEnd="3dp"
-                      android:contentDescription="@null"
-                      android:background="@drawable/btn_circle"
-                      android:src="@drawable/ic_pause_btn" />
-                  <ImageView
-                      android:id="@+id/next"
-                      android:layout_width="32dp"
-                      android:layout_height="32dp"
-                      android:layout_marginStart="3dp"
-                      android:layout_marginEnd="3dp"
-                      android:contentDescription="@null"
-                      android:src="@drawable/ic_next_btn" />
-              </LinearLayout>
-
-              <ProgressBar
-                  android:id="@+id/progress"
-                  style="?android:attr/progressBarStyleHorizontal"
-                  android:layout_width="match_parent"
-                  android:layout_height="3dp"
-                  android:layout_gravity="bottom"
-                  android:layout_marginStart="12dp"
-                  android:layout_marginEnd="12dp"
-                  android:layout_marginBottom="6dp"
-                  android:max="1000"
-                  android:maxHeight="3dp"
-                  android:minHeight="3dp"
-                  android:progress="0"
-                  android:progressDrawable="@drawable/progress_bar" />
-          </FrameLayout>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/layout/widget_tall.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-              android:id="@android:id/background"
-              android:layout_width="match_parent"
-              android:layout_height="match_parent"
-              android:background="@drawable/art_fallback"
-              android:clipToOutline="true">
-
-              <ImageView
-                  android:id="@+id/art"
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:contentDescription="@null"
-                  android:scaleType="centerCrop" />
-
-              <FrameLayout
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:background="@drawable/scrim" />
-
-              <LinearLayout
-                  android:id="@+id/content"
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:orientation="vertical"
-                  android:padding="14dp">
-                  <TextView
-                      android:id="@+id/title"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:ellipsize="end"
-                      android:fontFamily="sans-serif-medium"
-                      android:maxLines="1"
-                      android:textColor="#FFFFFFFF"
-                      android:shadowColor="#66000000"
-                      android:shadowDx="0"
-                      android:shadowDy="1"
-                      android:shadowRadius="4"
-                      android:textSize="15sp"
-                      android:textStyle="bold"
-                      android:gravity="center_horizontal" />
-                  <TextView
-                      android:id="@+id/artist"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="2dp"
-                      android:ellipsize="end"
-                      android:maxLines="1"
-                      android:textColor="#CCFFFFFF"
-                      android:shadowColor="#66000000"
-                      android:shadowDx="0"
-                      android:shadowDy="1"
-                      android:shadowRadius="4"
-                      android:textSize="12sp"
-                      android:gravity="center_horizontal" />
-
-                  <FrameLayout
-                      android:id="@+id/lyric_area"
-                      android:layout_width="match_parent"
-                      android:layout_height="0dp"
-                      android:layout_weight="1">
-                      <ViewFlipper
-                          android:id="@+id/lyric_flipper"
-                          android:layout_width="match_parent"
-                          android:layout_height="80dp"
-                          android:layout_gravity="center_vertical"
-                          android:inAnimation="@anim/lyric_in"
-                          android:outAnimation="@anim/lyric_out">
-                          <ImageView
-                              android:id="@+id/lyric_a"
-                              android:layout_width="match_parent"
-                              android:layout_height="match_parent"
-                              android:contentDescription="@null"
-                              android:scaleType="fitCenter" />
-                          <ImageView
-                              android:id="@+id/lyric_b"
-                              android:layout_width="match_parent"
-                              android:layout_height="match_parent"
-                              android:contentDescription="@null"
-                              android:scaleType="fitCenter" />
-                      </ViewFlipper>
-                      <TextView
-                          android:id="@+id/lyric_status"
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:layout_gravity="center_vertical"
-                          android:gravity="center"
-                          android:textColor="#99FFFFFF"
-                          android:shadowColor="#66000000"
-                          android:shadowDx="0"
-                          android:shadowDy="1"
-                          android:shadowRadius="4"
-                          android:textSize="13sp" />
-                  </FrameLayout>
-
-                  <ProgressBar
-                      android:id="@+id/progress"
-                      style="?android:attr/progressBarStyleHorizontal"
-                      android:layout_width="match_parent"
-                      android:layout_height="3dp"
-                      android:layout_marginTop="8dp"
-                      android:layout_marginBottom="10dp"
-                      android:max="1000"
-                      android:maxHeight="3dp"
-                      android:minHeight="3dp"
-                      android:progress="0"
-                      android:progressDrawable="@drawable/progress_bar" />
-                  <LinearLayout
-                      android:id="@+id/controls"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:gravity="center"
-                      android:orientation="horizontal">
-                      <ImageView
-                      android:id="@+id/prev"
-                      android:layout_width="32dp"
-                      android:layout_height="32dp"
-                      android:layout_marginStart="3dp"
-                      android:layout_marginEnd="3dp"
-                      android:contentDescription="@null"
-                      android:src="@drawable/ic_prev_btn" />
-                      <ImageView
-                      android:id="@+id/play"
-                      android:layout_width="44dp"
-                      android:layout_height="44dp"
-                      android:layout_marginStart="3dp"
-                      android:layout_marginEnd="3dp"
-                      android:contentDescription="@null"
-                      android:background="@drawable/btn_circle"
-                      android:src="@drawable/ic_pause_btn" />
-                      <ImageView
-                      android:id="@+id/next"
-                      android:layout_width="32dp"
-                      android:layout_height="32dp"
-                      android:layout_marginStart="3dp"
-                      android:layout_marginEnd="3dp"
-                      android:contentDescription="@null"
-                      android:src="@drawable/ic_next_btn" />
-                  </LinearLayout>
-              </LinearLayout>
-          </FrameLayout>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/layout/widget_tiny.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-              android:id="@android:id/background"
-              android:layout_width="match_parent"
-              android:layout_height="match_parent"
-              android:background="@drawable/art_fallback"
-              android:clipToOutline="true">
-
-              <ImageView
-                  android:id="@+id/art"
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:contentDescription="@null"
-                  android:scaleType="centerCrop" />
-
-              <FrameLayout
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:background="@drawable/scrim" />
-
-              <ImageView
-                  android:id="@+id/play"
-                  android:layout_width="40dp"
-                  android:layout_height="40dp"
-                  android:layout_gravity="center"
-                  android:background="@drawable/btn_circle"
-                  android:contentDescription="@null"
-                  android:src="@drawable/ic_pause_btn" />
-          </FrameLayout>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/layout/widget_wide.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-              android:id="@android:id/background"
-              android:layout_width="match_parent"
-              android:layout_height="match_parent"
-              android:background="@drawable/art_fallback"
-              android:clipToOutline="true">
-
-              <ImageView
-                  android:id="@+id/art"
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:contentDescription="@null"
-                  android:scaleType="centerCrop" />
-
-              <FrameLayout
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:background="@drawable/scrim" />
-
-              <LinearLayout
-                  android:id="@+id/content"
-                  android:layout_width="match_parent"
-                  android:layout_height="match_parent"
-                  android:orientation="horizontal"
-                  android:paddingStart="12dp"
-                  android:paddingTop="12dp"
-                  android:paddingEnd="12dp"
-                  android:paddingBottom="14dp">
-
-                  <LinearLayout
-                      android:id="@+id/left"
-                      android:layout_width="130dp"
-                      android:layout_height="match_parent"
-                      android:orientation="vertical">
-                  <TextView
-                      android:id="@+id/title"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:ellipsize="end"
-                      android:fontFamily="sans-serif-medium"
-                      android:maxLines="1"
-                      android:textColor="#FFFFFFFF"
-                      android:shadowColor="#66000000"
-                      android:shadowDx="0"
-                      android:shadowDy="1"
-                      android:shadowRadius="4"
-                      android:textSize="15sp"
-                      android:textStyle="bold" />
-                  <TextView
-                      android:id="@+id/artist"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:layout_marginTop="2dp"
-                      android:ellipsize="end"
-                      android:maxLines="1"
-                      android:textColor="#CCFFFFFF"
-                      android:shadowColor="#66000000"
-                      android:shadowDx="0"
-                      android:shadowDy="1"
-                      android:shadowRadius="4"
-                      android:textSize="12sp" />
-
-                      <FrameLayout
-                          android:layout_width="match_parent"
-                          android:layout_height="0dp"
-                          android:layout_weight="1" />
-
-                      <ProgressBar
-                          android:id="@+id/progress"
-                          style="?android:attr/progressBarStyleHorizontal"
-                          android:layout_width="match_parent"
-                          android:layout_height="3dp"
-                          android:layout_marginTop="8dp"
-                          android:layout_marginBottom="10dp"
-                          android:max="1000"
-                          android:maxHeight="3dp"
-                          android:minHeight="3dp"
-                          android:progress="0"
-                          android:progressDrawable="@drawable/progress_bar" />
-                      <LinearLayout
-                      android:id="@+id/controls"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:gravity="center"
-                      android:orientation="horizontal">
-                      <ImageView
-                      android:id="@+id/prev"
-                      android:layout_width="32dp"
-                      android:layout_height="32dp"
-                      android:layout_marginStart="3dp"
-                      android:layout_marginEnd="3dp"
-                      android:contentDescription="@null"
-                      android:src="@drawable/ic_prev_btn" />
-                      <ImageView
-                      android:id="@+id/play"
-                      android:layout_width="44dp"
-                      android:layout_height="44dp"
-                      android:layout_marginStart="3dp"
-                      android:layout_marginEnd="3dp"
-                      android:contentDescription="@null"
-                      android:background="@drawable/btn_circle"
-                      android:src="@drawable/ic_pause_btn" />
-                      <ImageView
-                      android:id="@+id/next"
-                      android:layout_width="32dp"
-                      android:layout_height="32dp"
-                      android:layout_marginStart="3dp"
-                      android:layout_marginEnd="3dp"
-                      android:contentDescription="@null"
-                      android:src="@drawable/ic_next_btn" />
-                  </LinearLayout>
-                  </LinearLayout>
-
-                  <FrameLayout
-                      android:id="@+id/lyric_area"
-                      android:layout_width="0dp"
-                      android:layout_height="match_parent"
-                      android:layout_marginStart="10dp"
-                      android:layout_weight="1">
-                      <ViewFlipper
-                          android:id="@+id/lyric_flipper"
-                          android:layout_width="match_parent"
-                          android:layout_height="80dp"
-                          android:layout_gravity="center_vertical"
-                          android:inAnimation="@anim/lyric_in"
-                          android:outAnimation="@anim/lyric_out">
-                          <ImageView
-                              android:id="@+id/lyric_a"
-                              android:layout_width="match_parent"
-                              android:layout_height="match_parent"
-                              android:contentDescription="@null"
-                              android:scaleType="fitCenter" />
-                          <ImageView
-                              android:id="@+id/lyric_b"
-                              android:layout_width="match_parent"
-                              android:layout_height="match_parent"
-                              android:contentDescription="@null"
-                              android:scaleType="fitCenter" />
-                      </ViewFlipper>
-                      <TextView
-                          android:id="@+id/lyric_status"
-                          android:layout_width="match_parent"
-                          android:layout_height="wrap_content"
-                          android:layout_gravity="center_vertical"
-                          android:gravity="center"
-                          android:textColor="#99FFFFFF"
-                          android:shadowColor="#66000000"
-                          android:shadowDx="0"
-                          android:shadowDy="1"
-                          android:shadowRadius="4"
-                          android:textSize="13sp" />
-                  </FrameLayout>
-              </LinearLayout>
-          </FrameLayout>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-              <background android:drawable="@color/ic_launcher_background" />
-              <foreground android:drawable="@drawable/ic_launcher_fg" />
-          </adaptive-icon>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/values/colors.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <color name="ic_launcher_background">#6C4DFF</color>
-          </resources>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/values/strings.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <string name="app_name">Music Widget</string>
-              <string name="widget_description">Now playing, with controls and live lyrics</string>
-          </resources>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/values/themes.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <style name="Theme.MusicWidget" parent="@android:style/Theme.DeviceDefault.DayNight" />
-          </resources>
-          __END_OF_FILE__
-          cat > "$P/app/src/main/res/xml/music_widget_info.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
-              android:description="@string/widget_description"
-              android:initialLayout="@layout/widget_idle"
-              android:minWidth="110dp"
-              android:minHeight="110dp"
-              android:minResizeWidth="40dp"
-              android:minResizeHeight="40dp"
-              android:resizeMode="horizontal|vertical"
-              android:targetCellWidth="2"
-              android:targetCellHeight="2"
-              android:updatePeriodMillis="0"
-              android:widgetCategory="home_screen" />
-          __END_OF_FILE__
-          cat > "$P/build.gradle.kts" <<'__END_OF_FILE__'
-          plugins {
-              id("com.android.application") version "8.7.3" apply false
-              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
-          }
-          __END_OF_FILE__
-          cat > "$P/gradle.properties" <<'__END_OF_FILE__'
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
-          android.useAndroidX=true
-          android.nonTransitiveRClass=true
-          kotlin.code.style=official
-          __END_OF_FILE__
-          cat > "$P/settings.gradle.kts" <<'__END_OF_FILE__'
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories {
-                  google()
-                 
+          mkdir -p "$P"
+          base64 -d <<'__END_OF_DATA__' | tar -xz -C "$P"
+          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
+          Rvav5zya+0uctxjXfTmO+7Uy2Zz1D05OT74BztX/9drq/W9vu7T/2Ej67td/r27vTHea3Xqjd9Kr9+5t51+nNv1x63zs3Tacr3sB
+          PzEVWP/gnvokHpC7/lva/V+3XZ7/NpKK6v/8+RotQDiF9Ss/qcSmmoqQVk+8CZ4b/8uQNwgWaVkX/LxpynwXLJfBjObC6n7paXix
+          lLP+0Xf9mfX/rU63p+n/y/W/mVTu/3X7RyKpd9+THb9Dtv5OvUt+wJfbRucPvfVjKrL+nyoA5K5/W7X/2iYHgHL9byJ9Tfs/Eluq
+          AODspAoA5iwmAJgzuQAAud+zAJC3/qfuw/Of/9ua/Xev1y7X/ybSd7//7+B+P7XtemP7j7/da6nA+n+R879T6v82kr6q/Z8QW7n9
+          bzblrf/Qu3/+/b9r0P+X779uJH33+3+v3rt17m3nfe9fpz82u3XbwduA3sev/OJuTanA+n8Z/X95/7+R9FXt/4TYSv3/ZlPW+ufR
+          /YbXbviM+j/bdjT937ZTnv83kl7K/j9ZjmPRB3y8lTyKUFm7j8DK5vAruQikDomvI3FAo6m/UHu9yhgzxhmLPeo4VxqrNl76Iel3
+          6Q3wR0hZ/D8ahf5sA/E/Orbq/9lrd8vz30bSV+X/fQPMyJsvtfMaQvUrPxqCaXjzMT/vcQIyGO+TOV5ysO02Ayv9QI3rn74WscYI
+          cIDsFeN/ON12Gf9jEyl9/qXXw57x/G+37Laq/9vutUv5fyOpKP8/Ct2Zd0JfultXHKh0yV+Co/Q4ZKrFGTz8Oly4IdknjHBc05gO
+          mDQkKiDEaDcyPMi8g4C9Ed6vQOxYsmPRLSuOk6ztOTi8v5BxkYr1HSlvUCsNTOosDTB/4IH0tqBhpn6CWNMpLm3wzES/Qh9l3Q8D
+          egigYxPmfHP9N08OiqJC1yDQsRum9C3GPMPFBrEfhCC/sOheZFUtfYJjk/55TBeYDceu3SR6toGeUkZGKjd7E8pj63VUT/GUceUC
+          ztzwxp9zxdlOGnQB+kuhwYm/3EcylM/c/JWUbIRg+OsiCDHPXwZivoTuYqhRkljAmxIGATG/+xWPMy8VZkIqOHJn/vShX4ncedSI
+          vNCfNGYeOX3PzEVm7PEbQiVmAAhxXczDlMi4YwgRz+MCqHKyDnvwa7+SDfCQ2i8KcMEUC530zl8izuxulEJLCLN8ANH/OpiOH0MX
+          NOj8CxGGtHLoVXXasilCQysRxP7+t0sQTiRsQzjZpq1ojVPZyuF9X7jzutIt4fnObDKMVYASWERp+218zF0uwxiU1Im0/57sKf8i
+          VOamcNAnDr1diO0j8abyfOMOYacildAxZKfRG8l+n9e5mT/PheGITKVbDnBguI4S7z5kvmMUPYyTzp8VeCHucxO69/7ygQt3ZiBJ
+          YLlNSE1RBBcUS5IbvOzRtlP5oEqdeYCU5i5Bv1OUlg9BtEwFXVV+CUeGW0y4Mte16UWRGJtBZSOxU1S0ywV8aSSaZf4k/GBh1HNv
+          hUfjPnFBy8b9H5mAuc+ncvUl8j1+AyR/e7MlbNPfrUb120q5+j9//NTwn3n3P46jx/90umX8z42kUv+nRrssrvvLVEI9m4opVax7
+          rA5q53EqKGAMQ5/sNoX2y7wTVrxfpgI+eV9LYhkpp7himgQc77KgfFBYN/AUZUIvDVUuf3xgp2sGgGH0K2fB8pZQAL43S/5+qpJJ
+          OMC3o4UQZ6yUEr7elLv/46PLzxr/e7vrqO8/bXftMv7/RlK5/5f3f+X933MJZ8N08StN8ZYmpzENgS3pExQYXSpQAFBzkFmFpL0V
+          haTiak98ebWIkFRUJiwsGyVq+nxdZzwz5VVjedVYXjUqMN/dVWM81wY9J34vb0CedgOy9tuPortHLuBLI/B5bz/Km48n3Hyo3IB+
+          NN36GxiBeuP/6Nv+NUitbZPIx2BimfUaZb9UOGm+zEKkPlkF4LjIaRRcDbYCQpbRBiDOT7ERiCVek32AmlnINuAbVmnl6n8IJU6f
+          9f7HduCxR0X/026V+p+NpFL/U+p/Sv3Py9l/d1DNwvNLDUSpgeAaCCOQql8UFIelxuL70Vg8hjYS4sgzpo7pY/oQklMRmXT3WWik
+          uNW1YswHlH1ESGLhyWbXGYOYUPBKKnzRsWSMZ0cbkAE4/4ZAG8l8b+7P2J5CBCZ/xsbkz9MLkaZSSpEcUywJs5ogB6uu3oHH4jQD
+          r8ULFtQAqMVynZCehqXr7whLb7aExalkGTelDLyRk9nyLnrWJZu+TRkKrb50M03wRUBxc/rxR9PmJM1EgQ1KhzdsUgYgfaPSgVI2
+          K3VABmMgSIq2JPleetOkK8dKb5rSm+Z7VMmX3jRf2X3SKrgv75S+em+afP2/P3/qCxA59p+2EBso1v+X8V82k0r9f6n//wb1/wXQ
+          Lm/8KZt+K+N22mxAkn0mLDoe0278mBnM2bTz95Bc/k/+el7/P7vdazua/1/5/u9mUsn/S/7/DfL/b+L+d51W/ZkQK5j1dx5t1j/1
+          JoUOc3ZhX898LU1psV/el5cW++X9d2ZwMEipd9qPmdKMaS1yw5sSLAy7mXbFIVaTc80B6UlXHWtGiaY6M8BmXXukgqdffYhFUq4/
+          FJDU6w0JLuMaRIRLvQoxAa10HQKpvBLJGHF5JVJeiZRXIt84ARe+EjF9TzKeyYxtfacXo99MafRWGr0VwevXYc71eCyVRm80qzR6
+          SwX8jo3e6KevIDCW4f5n5i9m7qLhzh/GC79x7/Se+hQQDfK0yvs/Pdvule//bCIVmn/Clqbu3Xx06z3qHdAc+49Wp9WT59+xbbt8
+          /3cjqej9nzt2yaZ57zUg4uPTnwBNDmQx8xQeBcaXLEWqGwp3g7Fv/iQIvfQ6xANHXM3khl2LS8P5tjy215sM6//end6Rv9bXxur8
+          v+O0uyX/30RKn39chNEanv/M5f/2tvb+p9PdLvn/JlJR/k8II7gLR17EmC9ShzUn8mq/ksKod/+zt985ODp6Q0kJ2K5Qy0sPvEyY
+          0tc/BH6d36yDAeSt/7atxn8l0L1y/W8iPXb9U+pgDICQ0BB+VXZPIca29QlNB98wEjKVYMaF40QbU9k9C77wUNR164u/vLX4/RbI
+          d9aUiGsW6kiipOaSpTwxpa//JRHmvY3s/05bW/9Op7T/30h6/Pp/mHpsMQ+AUpq49OnKr1hUIynYdyL8FoU88O79kXfgTdy76bJ5
+          4D6cgV6SnczK9bzRZFj/hCDWePj7j8ec/9rddqn/20hKmX/6VgZ/Amg+CZ6yD+Twf7vVVud/e7t8/2czqbD+b7Gg1NBYhMG9P/bC
+          dbkBjKUbOSrYbRnkQ6mQP/eXvjuldyWkmOyzAk+1yPAzf/6JmScnN/AGuy9z7oUHxpefVJ8hDeK95jHEQULMPw3GnmgE9W/5Mi2+
+          RnJDMop9bzplTTpp+bxBBeBuMXaX3rkX+sH41J9O/cRUjYNQTO0TsJsgfIBOzbwhQbbnUbOMl6bLMm0mNbeu7/zpuHkTuvDQ2+dl
+          tP42cuV/W7n/sZ3tdsn/N5IW07sbfx5ZvyF38MfVCmHYMfMmXH9K+BPy3xrfJazKTnO72a5YkPtgTdxp5MWlg/Cm+Q9veR0SaSJq
+          fg7AZ4pXJ1bhNFtNx5br+L3kOhtPzS228sm2voDdyFs/A8hf/5r879il/n8jCdYro4B/3IOlYtRv/Dz71Wl1dmZW42Dik4xYHrwa
+          HDV2fuDM4S7y9ujPn/vgExlnzIP5IHTnkQ83rBf78K4iBWDsgNTmNakLQzCZ+CMiyJUr/4VScyvylktU9D+bCJC3/rt2W13/ne0y
+          /vdGEt3/T925e+PNvPmSCQKhtwjI+gXnDS4bQLoJgpupV63FH2buvTcHq8jQnQqfKSmdY93nQbiMM38nm/wPY2/hzceEqzyQY1Mw
+          vQPxIrMHp8gwvGX1Qv14tHd8MvxwNjy/+PC3w/3B8OLw/MNl7alDwF7ChJ+HwT+80bIJek6rb1VEHecP/nw0vRt71cprIsRUaiUL
+          K1OZylSmMpWpTGUqU5nKVKYylalMZSpTmcpUpjKVqUxlKtPLp/8P3HzH1ADgAQA=
+          __END_OF_DATA__
+          echo "PROJECT_DIR=$P" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+
+      - name: Accept all SDK licenses
+        run: yes | sdkmanager --licenses || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Build debug APK
+        run: |
+          cd "$PROJECT_DIR"
+          gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MusicWidget-APK
+          path: out/app-debug.apk
